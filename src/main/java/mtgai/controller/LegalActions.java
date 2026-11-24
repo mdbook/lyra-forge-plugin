@@ -10,6 +10,9 @@ import forge.ai.ComputerUtilCost;
 import forge.ai.ComputerUtilMana;
 import forge.game.Game;
 import forge.game.GameActionUtil;
+import forge.game.ability.AbilityUtils;
+import forge.game.ability.ApiType;
+import forge.game.ability.effects.CharmEffect;
 import forge.game.card.Card;
 import forge.game.card.CardCollection;
 import forge.game.card.CardLists;
@@ -205,7 +208,24 @@ public final class LegalActions {
                 && sa.checkRestrictions(player)
                 && sa.isLegalAfterStack()
                 && ComputerUtilAbility.isFullyTargetable(sa)
+                && charmHasModes(sa)
                 && ComputerUtilCost.canPayCost(sa, player, false);
+    }
+
+    /**
+     * A charm needs enough legal modes (CR 603.3c, as {@link CharmEffect#makeChoices} counts them): the base
+     * ability has no targets of its own, so isFullyTargetable passes an Abrade with no creature and no artifact,
+     * and the cast then fails before any choice is asked.
+     */
+    static boolean charmHasModes(SpellAbility sa) {
+        if (sa.getApi() != ApiType.Charm || sa.isEntwine() || sa.hasParam("CanRepeatModes")) {
+            return true;
+        }
+        final Card host = sa.getHostCard();
+        final int num = AbilityUtils.calculateAmount(host, sa.getParamOrDefault("CharmNum", "1"), sa);
+        final int min = sa.hasParam("MinCharmNum") ? AbilityUtils.calculateAmount(host, sa.getParam("MinCharmNum"), sa)
+                : num;
+        return CharmEffect.makePossibleOptions(sa).size() >= min;
     }
 
     /**

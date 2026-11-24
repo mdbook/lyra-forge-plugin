@@ -26,15 +26,17 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
 import forge.deck.Deck;
+import forge.game.GameType;
 import mtgai.bootstrap.ForgeBootstrap;
 import mtgai.controller.LobbyPlayerExternal;
 import mtgai.decision.DecisionOracle;
 import mtgai.decision.RandomOracle;
 import mtgai.decision.TeacherOracle;
 import mtgai.encode.CardVocab;
-import mtgai.encode.ObservationEncoder;
+import mtgai.encode.ObservationProfile;
 import mtgai.match.Handicap;
 import mtgai.match.HeadlessMatch;
+import mtgai.onnx.ModelAdmission;
 import mtgai.onnx.ModelSource;
 import mtgai.onnx.OnnxOracle;
 import mtgai.ops.GameArchive;
@@ -129,6 +131,17 @@ import mtgai.transport.TrajectorySink;
  * {@code v<version>@*} (learner {@code --milestone-deck-set}) draws the same way, the model piloting the opp_pool deck;
  * a worker older than that plays it as a plain pool game (its row has no {@code own_deck}).
  *
+ * <p>Worker-only Brawl opt-in: {@code --format brawl --deck-set <manifest.json>} requires a homogeneous Brawl
+ * manifest and usable {@code @*} opponents for both seats; no plain-deck fallback. Default {@code --format pauper}
+ * keeps the legacy Constructed game rules. Rows include actual format, game type, deck IDs and individual hashes.
+ * This does not configure a learner or enable live training.
+ * {@code --observation-profile pauper10|brawl11} defaults to 10, even for Brawl. Encoder 11 additionally requires
+ * {@code --vocab <registry.tsv> --cardfeat <content.bin[.gz]>}: local pinned identities checked against every sidecar.
+ * Brawl11 supports neural self, Forge deck-set opponents and frozen pool members named {@code v<version>@*} (each
+ * must carry encoder 11, profile, caps and registry/cardfeat SHAs equal to the current model's, and pilots a Brawl
+ * deck-set deck; played, not recorded); search targets and humanseat preview remain explicitly unsupported, never
+ * silently routed to encoder 10.
+ *
  * <p>Search targets ({@link SearchTargets}): with
  * {@code --search-agent gumbel-<n>[-m<k>] --search-frac f} the recorded model seats of training games search a seeded
  * fraction f of their copy points; a searched step is SEARCHED | NOT_POLICY with pi' (schema 3 chunk), every other step
@@ -140,14 +153,25 @@ final class SelfPlay {
     }
 
     static int run(Main.Args a) throws Exception {
+        final Format format = Format.parse(a.getOr("--format", "pauper"));
+        final ObservationProfile profile = observationProfile(a.getOr("--observation-profile", "pauper10"), format);
+        if (format == Format.BRAWL && (a.get("--deck-set") == null || a.get("--vs") != null)) {
+            throw new IllegalArgumentException("--format brawl requires --deck-set and deck-set opponents (no --vs)");
+        }
         final String host = hostName();
         final int worker = a.intOr("--worker-id", 0);
         // --models DIR or http(s)://BASE/ (ModelSource); --out DIR or tcp://LEARNER:5555 (TrajectorySink)
         final ModelSource models = ModelSource.open(sub(a.req("--models"), host, worker));
         final TrajectorySink out = a.get("--out") == null ? null : TrajectorySink.open(sub(a.get("--out"), host, worker));
         final String vocabPath = sub(a.req("--vocab"), host, worker);
+        final ModelAdmission admission = profile == ObservationProfile.ENCODER11
+                ? ModelAdmission.brawl11(Path.of(vocabPath), Path.of(sub(a.req("--cardfeat"), host, worker)))
+                : ModelAdmission.pauper10();
         final CardVocab vocab = CardVocab.load(Path.of(vocabPath));
         final String[] decks = a.req("-d").split(",");
+        if (decks.length != 2) {
+            throw new IllegalArgumentException("selfplay requires exactly two -d decks");
+        }
         for (int i = 0; i < decks.length; i++) {
             decks[i] = sub(decks[i], host, worker);
         }
@@ -157,6 +181,11 @@ final class SelfPlay {
         final boolean vsRandom = "random".equals(a.get("--vs"));
         final boolean evalGreedy = Boolean.parseBoolean(a.getOr("--eval-greedy", "true"));
         final Path rows = a.get("--eval-out") == null ? null : Path.of(sub(a.get("--eval-out"), host, worker));
+        // eval-only baseline: a stock Forge AI plays the learner's seat (same seeds and deck pairings as a model eval)
+        final String learnerPilot = a.get("--learner-pilot");
+        if (learnerPilot != null && (!LobbyPlayerExternal.isForgeAgent(learnerPilot) || out != null || rows == null)) {
+            throw new IllegalArgumentException("--learner-pilot takes a Forge agent, needs --eval-out and forbids --out");
+        }
         final int threads = threads(a.getOr("--threads", "1"), host);
         final String crashDir = a.get("--crash-dir") == null ? null : sub(a.get("--crash-dir"), host, worker);
         if (rows != null && rows.getParent() != null) {
@@ -164,6 +193,9 @@ final class SelfPlay {
         }
         final long gameStart = a.longOr("--game-start", resumeAfter(rows));
         final SearchTargets st = SearchTargets.of(a); // null = off (validated here: a bad flag fails at startup)
+        if (profile == ObservationProfile.ENCODER11 && st != null) {
+            throw new IllegalArgumentException("brawl11 search targets are not supported in this integration");
+        }
         if (st != null) {
             System.out.println("selfplay: search targets " + st);
         }
@@ -181,7 +213,7 @@ final class SelfPlay {
                 String.valueOf(Path.of(decks[0]).toAbsolutePath().getParent())), host, worker)), deckTexts);
         // learner --deck-set: "<agent>@*" entries draw both decks from latest.json's own_pool / opp_pool (null = dropped)
         final DeckSet deckSet = a.get("--deck-set") == null ? null
-                : DeckSet.load(Path.of(sub(a.get("--deck-set"), host, worker)), deckTexts);
+                : DeckSet.load(Path.of(sub(a.get("--deck-set"), host, worker)), deckTexts, format);
         final Path zip = ForgeBootstrap.get().res().resolve("cardsfolder/cardsfolder.zip");
         final byte[] cardsSha = Files.exists(zip) ? MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(zip)) : new byte[32];
         final String commit = a.getOr("--engine-commit", System.getProperty("mtgai.engineCommit", ""));
@@ -189,8 +221,11 @@ final class SelfPlay {
 
         System.out.printf(Locale.ROOT, "selfplay: host %s worker %d, %d threads, games from %d (seed %d), %d/version%n",
                 host, worker, threads, gameStart, seedBase + gameStart, perVersion);
+        final JsonObject profileStamp = new JsonObject();
+        admission.stamp(profileStamp);
+        System.out.println("selfplay: observation " + profileStamp);
         final Source src = new Source(models, perVersion, gameStart, maxGames, a.intOr("--poll-ms", 200), seedBase,
-                vsRandom ? List.of(Opponent.RANDOM) : null, oppDecks, deckSet);
+                vsRandom ? List.of(Opponent.RANDOM) : null, oppDecks, deckSet, admission);
         final SelfPlayOps ops = new SelfPlayOps(a, host, worker, src, out);
         final java.util.concurrent.atomic.AtomicLong searchedTotal = new java.util.concurrent.atomic.AtomicLong();
         final java.util.concurrent.atomic.AtomicLong searchNanosTotal = new java.util.concurrent.atomic.AtomicLong();
@@ -217,6 +252,7 @@ final class SelfPlay {
                             final long g = cl.game;
                             final long v = cl.model.model.version();
                             final HeadlessMatch.Config c = Main.baseConfig(a);
+                            c.observationProfile = profile;
                             if (crashDir != null) {
                                 c.crashDir = Path.of(crashDir);
                             }
@@ -237,7 +273,7 @@ final class SelfPlay {
                             if (opp.oppDeck() != null && od == null) {
                                 throw new IllegalStateException("opponent deck " + opp.oppDeck() + " not loaded");
                             }
-                            final int odSeat = od == null ? -1 : 1 - learnerSeat;
+                            final int odSeat = od == null ? -1 : 1 - (self ? (int) (g % 2) : learnerSeat);
                             // the learner's seat pilots another deck (learner --own-decks; a self game: both seats;
                             // never a teacher game, opponents() drops it there; the loader kept only loaded ones)
                             final OppDecks.Entry own = ds != null ? ds[0]
@@ -261,7 +297,10 @@ final class SelfPlay {
                             final mtgai.search.GumbelOracle[] searchers = new mtgai.search.GumbelOracle[2];
                             for (int i = 0; i < 2; i++) {
                                 DecisionOracle o;
-                                if (teach && i == learnerSeat) { // recorded, model version 0 (not a model seat)
+                                if (learnerPilot != null && i == learnerSeat) { // baseline: stock AI, not a model
+                                    o = null;
+                                    agents[i] = learnerPilot;
+                                } else if (teach && i == learnerSeat) { // recorded, model version 0 (not a model seat)
                                     o = new TeacherOracle(vocab);
                                     agents[i] = o.name();
                                     rec[i] = true;
@@ -291,12 +330,13 @@ final class SelfPlay {
                                     o = new RandomOracle();
                                     agents[i] = "random";
                                 }
-                                c.oracles[i] = o == null ? null : ops.wrap(o, agents[i].equals("onnx"), c.gameId);
+                                c.oracles[i] = o == null ? null : ops.wrap(o, agents[i].equals("onnx"), c.gameId, profile);
                             }
                             // each seat's deck: own deck (learner's seat; a self game: both), opponent deck, else -d's
                             final OppDecks.Entry[] pilot = new OppDecks.Entry[2];
                             for (int i = 0; i < 2; i++) {
-                                pilot[i] = own != null && (self || i == ownSeat) ? own : i == odSeat ? od : null;
+                                pilot[i] = own != null && (self && ds == null || i == ownSeat)
+                                        ? own : i == odSeat ? od : null;
                             }
                             final String[] gameDecks = decks.clone();
                             final String[] gameTexts = deckTexts.clone();
@@ -312,11 +352,13 @@ final class SelfPlay {
                             }
                             final byte[] gameDeckSha = pilot[0] == null && pilot[1] == null ? deckSha
                                     : manifestSha(gameTexts[0], gameTexts[1]);
+                            format.configure(c, ds);
+                            final String[] hashes = {deckHash(gameTexts[0]), deckHash(gameTexts[1])};
                             final HeadlessMatch.Result r = HeadlessMatch.play(c);
-                            final String row = row(r, worker, g, v, c.seed, agents, c.modelVersions, opp, learnerSeat,
+                            final String row = stampedRow(row(r, worker, g, v, c.seed, agents, c.modelVersions, opp, learnerSeat,
                                     c.seats, greedy, hc, hcSeat, teach ? learnerSeat : -1, ownSeat,
                                     own == null ? null : own.name(), od == null ? null : od.name(),
-                                    st == null ? null : searchers);
+                                    st == null ? null : searchers, format, c.gameType, hashes), admission);
                             for (mtgai.search.GumbelOracle s : searchers) {
                                 if (s != null) {
                                     searchedTotal.addAndGet(s.searchedThisGame());
@@ -331,7 +373,7 @@ final class SelfPlay {
                             if (out != null) {
                                 out.accept(String.format("w%02d-v%06d-g%06d.mtgt", worker, v, g),
                                         chunks(r, c.modelVersions, rec, worker, g, c.seed, engine, cardsSha, gameDeckSha,
-                                                cl.model.model.encoder()), row);
+                                                profile.version()), row);
                             }
                             ops.afterGame(c, r, worker, g, gameDecks, vocabPath, engine, cardsSha, gameDeckSha);
                             if (rows != null) {
@@ -379,8 +421,7 @@ final class SelfPlay {
 
     /**
      * One chunk per recorded seat ({@code rec}); the header carries both seats' model versions (0 = not a model) and
-     * {@code encoder}: the current model's encoder_version (an encoder-9 model on this encoder-10 jar: 9, so its learner
-     * keeps the chunks; the observations are exact input for it, {@link ObservationEncoder#runs}).
+     * {@code encoder}: the actual explicitly selected encoder (admission requires every model to agree).
      */
     static List<byte[]> chunks(HeadlessMatch.Result r, long[] versions, boolean[] rec, int worker, long g, long seed,
                                byte[] engine, byte[] cardsSha, byte[] deckSha, int encoder) {
@@ -425,7 +466,8 @@ final class SelfPlay {
                       int teacherSeat, // the imitation teacher's seat (-1 = none; the teacher is opp.teacher())
                       int ownSeat, // the learner's seat piloting ownDeck (-1 = none; a self game: g % 2)
                       String ownDeck, String oppDeck, // the decks played instead of the -d ones (null = none)
-                      mtgai.search.GumbelOracle[] searchers) { // search targets on: per seat (null = none); off: null
+                      mtgai.search.GumbelOracle[] searchers, // search targets on: per seat (null = none); off: null
+                      Format format, GameType gameType, String[] deckHashes) {
         final Map<String, Object> m = new LinkedHashMap<>();
         m.put("worker", worker);
         m.put("game", g);
@@ -452,9 +494,20 @@ final class SelfPlay {
         m.put("log_hash", HeadlessMatch.hash(HeadlessMatch.normalise(r.log)));
         m.put("model_versions", List.of(versions[0], versions[1]));
         m.put("decks", List.of(seats[0].deckName(), seats[1].deckName()));
+        m.put("format", format.id());
+        m.put("game_type", gameType == null ? "Constructed" : gameType.name());
+        m.put("deck_sha256", List.of(deckHashes[0], deckHashes[1]));
+        final int view = learnerSeat >= 0 ? learnerSeat : (int) (g % 2);
+        m.put("own_deck_id", seats[view].deckName());
+        m.put("opp_deck_id", seats[1 - view].deckName());
+        m.put("own_deck_sha256", deckHashes[view]);
+        m.put("opp_deck_sha256", deckHashes[1 - view]);
         m.put("opponent", opp.name());
         m.put("opp_deck", oppDeck); // learner --opp-decks / --deck-set: the deck the stock AI piloted (null = -d's)
         m.put("learner_seat", learnerSeat);
+        // a --learner-pilot baseline: the stock AI in the learner's seat (null = the model played it)
+        m.put("learner_pilot", learnerSeat >= 0 && LobbyPlayerExternal.isForgeAgent(agents[learnerSeat])
+                ? agents[learnerSeat] : null);
         m.put("train", opp.train());
         m.put("greedy", greedy);
         m.put("madness_unpayable", List.of(r.stats[0].madnessUnpayable, r.stats[1].madnessUnpayable));
@@ -481,6 +534,54 @@ final class SelfPlay {
     }
 
     // ------------------------------------------------------------------ config helpers
+
+    static ObservationProfile observationProfile(String value, Format format) {
+        return switch (value) {
+            case "pauper10" -> ObservationProfile.ENCODER10;
+            case "brawl11" -> {
+                if (format != Format.BRAWL) {
+                    throw new IllegalArgumentException("--observation-profile brawl11 requires --format brawl");
+                }
+                yield ObservationProfile.ENCODER11;
+            }
+            default -> throw new IllegalArgumentException("unsupported observation profile: " + value);
+        };
+    }
+
+    static String stampedRow(String row, ModelAdmission admission) {
+        final JsonObject m = com.google.gson.JsonParser.parseString(row).getAsJsonObject();
+        admission.stamp(m);
+        return m.toString();
+    }
+
+    /** Worker-only format routing. Missing manifest format is legacy Pauper; Brawl requires an explicit opt-in. */
+    enum Format {
+        PAUPER, BRAWL;
+
+        String id() {
+            return name().toLowerCase(Locale.ROOT);
+        }
+
+        static Format parse(String value) {
+            return switch (value) {
+                case "pauper" -> PAUPER;
+                case "brawl" -> BRAWL;
+                default -> throw new IllegalArgumentException("unsupported selfplay format: " + value);
+            };
+        }
+
+        void configure(HeadlessMatch.Config c, OppDecks.Entry[] drawn) {
+            if (this == BRAWL) {
+                if (drawn == null || drawn.length != 2 || drawn[0] == null || drawn[1] == null) {
+                    throw new IllegalArgumentException("Brawl requires both decks from --deck-set; no -d fallback");
+                }
+                ForgeBootstrap.get(); // GameType initialisation reads the Localizer
+                c.gameType = GameType.Brawl;
+            } else {
+                c.gameType = null; // preserve legacy Constructed setup, including flag-off trajectory bytes
+            }
+        }
+    }
 
     /** {@code "6"} or a per-host map {@code "hostA=6,hostB=4[,*=1]"}. */
     static int threads(String spec, String host) {
@@ -716,6 +817,10 @@ final class SelfPlay {
         return MessageDigest.getInstance("SHA-256").digest((seat0 + seat1).getBytes(StandardCharsets.UTF_8));
     }
 
+    static String deckHash(String text) throws java.security.NoSuchAlgorithmException {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
+    }
+
     /**
      * Decks a stock-AI opponent pilots instead of the worker's own other deck (learner {@code --opp-decks}) or the
      * learner's seat pilots instead of its own (learner {@code --own-decks}): {@code <dir>/<name>.dck}, loaded once; a
@@ -771,29 +876,58 @@ final class SelfPlay {
     /**
      * The decks of a deck-set manifest (learner {@code --deck-set}; {@code decks[]}: {@code id}, {@code file} relative to
      * the manifest, {@code sha256} of the file, {@code heldout}), loaded on first use, and the per-version weight tables
-     * of latest.json. A held-out deck is never loaded, so never drawn, whatever the tables say.
+     * of latest.json. Manifest format (missing = Pauper) must match the worker; deck formats inherit it and must agree.
+     * Format validation is eager; a held-out deck is never loaded, so never drawn, whatever the tables say.
      */
     static final class DeckSet {
         private final Path dir;
         private final Map<String, JsonObject> decks;
         private final String[] own;
         private final Map<String, Optional<OppDecks.Entry>> cache = new HashMap<>();
+        private final Format format;
 
-        private DeckSet(Path dir, Map<String, JsonObject> decks, String[] own) {
+        private DeckSet(Path dir, Map<String, JsonObject> decks, String[] own, Format format) {
             this.dir = dir;
             this.decks = decks;
             this.own = own.clone();
+            this.format = format;
         }
 
         /** {@code own}: the .dck texts of the worker's own seat-0 / seat-1 decks (for {@link OppDecks.Entry}'s shas). */
         static DeckSet load(Path manifest, String[] own) throws IOException {
+            return load(manifest, own, Format.PAUPER);
+        }
+
+        static DeckSet load(Path manifest, String[] own, Format requested) throws IOException {
+            final JsonObject root = com.google.gson.JsonParser.parseString(Files.readString(manifest)).getAsJsonObject();
+            final Format format = Format.parse(root.has("format") ? root.get("format").getAsString() : "pauper");
+            if (format != requested) {
+                throw new IllegalArgumentException("deck-set format " + format.id() + " does not match --format "
+                        + requested.id());
+            }
             final Map<String, JsonObject> decks = new HashMap<>();
-            for (JsonElement e : com.google.gson.JsonParser.parseString(Files.readString(manifest)).getAsJsonObject()
-                    .getAsJsonArray("decks")) {
-                decks.put(e.getAsJsonObject().get("id").getAsString(), e.getAsJsonObject());
+            for (JsonElement e : root.getAsJsonArray("decks")) {
+                final JsonObject d = e.getAsJsonObject();
+                final Format deckFormat = d.has("format") ? Format.parse(d.get("format").getAsString()) : format;
+                if (deckFormat != format) {
+                    throw new IllegalArgumentException("mixed deck-set formats: " + d.get("id").getAsString());
+                }
+                decks.put(d.get("id").getAsString(), d);
             }
             System.out.println("selfplay: deck set " + manifest + ", " + decks.size() + " decks");
-            return new DeckSet(manifest.toAbsolutePath().getParent(), decks, own);
+            return new DeckSet(manifest.toAbsolutePath().getParent(), decks, own, format);
+        }
+
+        /** Never turn an unusable Brawl pool (or a plain opponent) into legacy -d self-play. */
+        void validateOpponents(List<Opponent> opponents, Tables tables) {
+            validateOpponents(opponents, tables, false);
+        }
+
+        void validateOpponents(List<Opponent> opponents, Tables tables, boolean brawl11) {
+            if (format == Format.BRAWL && (tables == null || opponents.isEmpty()
+                    || opponents.stream().anyMatch(o -> !o.deckSet() && !(brawl11 && o.self())))) {
+                throw new IllegalArgumentException("Brawl requires usable own_pool/opp_pool and only <agent>@* opponents");
+            }
         }
 
         /** The deck {@code id}; null if it is held out, not in the manifest, fails its sha256 or does not load. */
@@ -987,11 +1121,14 @@ final class SelfPlay {
         /** Opponents of the current version; frozen pool models by file (only models that loaded are listed). */
         private List<Opponent> opponents = List.of(Opponent.SELF);
         private Map<String, Loaded> frozen = new HashMap<>();
+        private Map<String, JsonObject> frozenMetadata = new HashMap<>();
         private final List<Opponent> fixed;
         /** Opponent decks of {@code <agent>@<deck>} entries (null: such entries are dropped). */
         private final OppDecks oppDecks;
         /** Decks of {@code <agent>@*} entries (null: such entries are dropped) and the current version's tables. */
         private final DeckSet deckSet;
+        private final ModelAdmission admission;
+        private JsonObject installedMetadata;
         private Tables tables;
         private final long seedBase;
         private int onCurrent;
@@ -1021,11 +1158,18 @@ final class SelfPlay {
         /** {@code deckSet}: where {@code <agent>@*} entries draw their decks (null = such entries are dropped). */
         Source(ModelSource models, int perVersion, long start, long maxGames, int pollMs, long seedBase,
                List<Opponent> fixed, OppDecks oppDecks, DeckSet deckSet) {
+            this(models, perVersion, start, maxGames, pollMs, seedBase, fixed, oppDecks, deckSet,
+                    ModelAdmission.pauper10());
+        }
+
+        Source(ModelSource models, int perVersion, long start, long maxGames, int pollMs, long seedBase,
+               List<Opponent> fixed, OppDecks oppDecks, DeckSet deckSet, ModelAdmission admission) {
             this.models = models;
             this.seedBase = seedBase;
             this.fixed = fixed;
             this.oppDecks = oppDecks;
             this.deckSet = deckSet;
+            this.admission = admission;
             if (fixed != null) {
                 opponents = fixed;
             }
@@ -1056,7 +1200,9 @@ final class SelfPlay {
                         om.retain();
                     }
                     // playable() kept a deck-set entry only with this version's tables
-                    final OppDecks.Entry[] ds = opp.deckSet() ? tables.draw(seedBase + next) : null;
+                    final OppDecks.Entry[] ds = opp.deckSet()
+                            || admission.profile() == ObservationProfile.ENCODER11 && opp.self()
+                            ? tables.draw(seedBase + next) : null;
                     return new Claim(current, next++, opp, om, ds);
                 }
                 wait(pollMs);
@@ -1079,78 +1225,208 @@ final class SelfPlay {
             return done;
         }
 
-        /** Background: load each new latest.json version into a fresh session, swap it in for the next game start. */
+        /** Pool producers attach file/sha256/version, unlike plain agents; a missing member is still a model claim. */
+        private static boolean declaresFrozenModel(JsonObject o) {
+            return o.has("file") || o.has("sha256") || o.has("version");
+        }
+
+        /** Check unsupported modes BEFORE opponent filtering (which can otherwise silently fall back to self). */
+        static void validateBrawl11Mode(JsonObject meta) {
+            if (meta.has("opponents")) {
+                for (JsonElement e : meta.getAsJsonArray("opponents")) {
+                    final JsonObject o = e.getAsJsonObject();
+                    final String name = o.get("name").getAsString();
+                    if (declaresFrozenModel(o)) {
+                        // a frozen member pilots a Brawl deck-set deck (v<N>@*) and carries its own full identity
+                        // (admitted against the current model's in loadOnce); nothing is inherited from the current model
+                        if (!isPoolDeckSetName(name) || !o.has("file") || !o.has("sha256") || !o.has("version")
+                                || o.has("teacher")) {
+                            throw new IllegalArgumentException(
+                                    "brawl11 frozen members must be v<N>@* with file, sha256 and version");
+                        }
+                        continue;
+                    }
+                    if ((!name.equals("self") && !isDeckSetAgent(name)) || o.has("teacher")) {
+                        throw new IllegalArgumentException(
+                                "brawl11 supports neural self, frozen v<N>@* and Forge deck-set opponents only");
+                    }
+                }
+            }
+        }
+
+        private void validateBrawl11Deck(OppDecks.Entry entry) {
+            final Deck d = entry.deck();
+            if (!d.has(forge.deck.DeckSection.Commander)
+                    || d.get(forge.deck.DeckSection.Commander).countAll() != 1) {
+                throw new IllegalArgumentException("brawl11 requires one declared commander: " + entry.name());
+            }
+            for (var pool : List.of(d.getMain(), d.get(forge.deck.DeckSection.Commander))) {
+                for (var card : pool) {
+                    admission.requireContent(card.getKey().getName());
+                }
+            }
+        }
+
+        /** Immutable producer artifact identity, excluding sampling/game metadata. */
+        private static JsonObject artifactIdentity(JsonObject meta) {
+            final JsonObject identity = new JsonObject();
+            for (String key : List.of("file", "version", "sha256", "encoder_version", "observation_profile",
+                    "observation_caps", "registry_sha256", "cardfeat_sha256")) {
+                if (meta.has(key)) {
+                    identity.add(key, meta.get(key).deepCopy());
+                }
+            }
+            return identity;
+        }
+
+        /**
+         * One transactional poll. Validate all sidecars every time; versioned filenames and their SHA are immutable
+         * producer artifacts. An identity already verified and installed in this Source reuses its in-memory session,
+         * not the backing file (and never installs unverified in-place mutations). No persistent byte cache.
+         */
+        void loadOnce() throws Exception {
+            final JsonObject meta = models.latest();
+            if (meta == null) {
+                return;
+            }
+            final long t0 = System.nanoTime();
+            final boolean brawl11 = admission.profile() == ObservationProfile.ENCODER11;
+            admission.validate(meta);
+            if (brawl11) {
+                validateBrawl11Mode(meta);
+                if (fixed != null || deckSet == null || deckSet.format != Format.BRAWL) {
+                    throw new IllegalArgumentException("brawl11 requires a Brawl manifest and its opponents");
+                }
+            }
+            final Map<String, JsonObject> poolMetadata = new HashMap<>();
+            // Validate each frozen model's OWN claims before filtering, even if disabled or already cached.
+            if (fixed == null && meta.has("opponents")) {
+                for (JsonElement e : meta.getAsJsonArray("opponents")) {
+                    final JsonObject o = e.getAsJsonObject().deepCopy();
+                    if (declaresFrozenModel(o)) {
+                        if (!o.has("encoder_version")) {
+                            o.addProperty("encoder_version", 10); // legacy pool sidecars, not Brawl inheritance
+                        }
+                        admission.validate(o);
+                        final String file = o.get("file").getAsString();
+                        final JsonObject identity = artifactIdentity(o);
+                        final JsonObject duplicate = poolMetadata.put(file, identity);
+                        if (duplicate != null && !duplicate.equals(identity)) {
+                            throw new IllegalStateException("contradictory frozen sidecars for " + file);
+                        }
+                    }
+                }
+            }
+            final Tables tb = deckSet == null || fixed != null ? null : deckSet.tables(meta);
+            final List<Opponent> ops = playable(fixed != null ? fixed : opponents(meta), oppDecks, tb);
+            if (deckSet != null) {
+                deckSet.validateOpponents(ops, tb, brawl11);
+            }
+            if (brawl11) {
+                for (OppDecks.Entry e : tb.own) {
+                    validateBrawl11Deck(e);
+                }
+                for (OppDecks.Entry e : tb.opp) {
+                    validateBrawl11Deck(e);
+                }
+            }
+            // All current/frozen metadata admission above precedes even an unchanged-identity return.
+            if (meta.equals(installedMetadata)) {
+                return;
+            }
+            final JsonObject identity = artifactIdentity(meta);
+            final boolean reuseCurrent = installedMetadata != null
+                    && identity.equals(artifactIdentity(installedMetadata));
+            final Map<String, byte[]> poolBytes = new HashMap<>();
+            for (var e : poolMetadata.entrySet()) {
+                if (!e.getValue().equals(frozenMetadata.get(e.getKey())) || !frozen.containsKey(e.getKey())) {
+                    poolBytes.put(e.getKey(), models.verifiedBytes(e.getValue(), admission));
+                }
+            }
+            Loaded candidate = null;
+            boolean allocated = !reuseCurrent;
+            final Map<String, Loaded> fz = new HashMap<>();
+            try {
+                if (reuseCurrent) {
+                    synchronized (this) {
+                        if (done) {
+                            return;
+                        }
+                        candidate = current;
+                        candidate.retain();
+                    }
+                } else {
+                    candidate = new Loaded(new OnnxOracle.Model(meta.get("version").getAsLong(),
+                            models.verifiedBytes(meta, admission)).encoder(admission.profile().version()));
+                }
+                for (Opponent o : ops) {
+                    if (o.model() && !fz.containsKey(o.file())) {
+                        Loaded l;
+                        synchronized (this) {
+                            if (done) {
+                                return; // close may have released the reusable frozen session during byte work
+                            }
+                            l = poolMetadata.get(o.file()).equals(frozenMetadata.get(o.file())) ? frozen.get(o.file()) : null;
+                            if (l != null) {
+                                l.retain(); // candidate owns a hold; old Source ownership is released after the swap
+                            }
+                        }
+                        if (l == null) {
+                            l = new Loaded(new OnnxOracle.Model(o.version(), poolBytes.get(o.file()))
+                                    .encoder(admission.profile().version()));
+                            allocated = true;
+                        }
+                        fz.put(o.file(), l);
+                    }
+                }
+                final List<Loaded> old = new ArrayList<>();
+                synchronized (this) {
+                    if (done) {
+                        return; // finally releases all uninstalled candidates
+                    }
+                    final boolean newVersion = current == null || current.model.version() != candidate.model.version();
+                    if (current != null) {
+                        old.add(current);
+                    }
+                    old.addAll(frozen.values());
+                    current = candidate;
+                    frozen = fz;
+                    frozenMetadata = poolMetadata;
+                    opponents = ops.isEmpty() ? List.of(Opponent.SELF) : List.copyOf(ops);
+                    tables = tb;
+                    installedMetadata = meta.deepCopy();
+                    if (newVersion) {
+                        onCurrent = 0;
+                    }
+                    candidate = null; // ownership transferred to Source
+                    if (allocated) {
+                        loads.incrementAndGet();
+                    }
+                    lastLoadMs = (System.nanoTime() - t0) / 1_000_000;
+                    notifyAll();
+                }
+                for (Loaded o : old) {
+                    o.release();
+                }
+            } finally {
+                if (candidate != null) {
+                    candidate.release();
+                    for (Loaded o : fz.values()) {
+                        o.release();
+                    }
+                }
+            }
+        }
+
+        /** Background polling; IO outages are transient, invalid admission fails closed. */
         void loadLoop() {
             try {
                 while (!isDone()) {
-                    OnnxOracle.Model m = null;
-                    List<Opponent> ops = null;
-                    Tables tb = null;
-                    final Map<String, Loaded> fz = new HashMap<>();
-                    try { // an unreachable/slow model server is transient: keep playing the current model, retry
-                        final JsonObject meta = models.latest();
-                        final long lv = meta == null ? -1 : meta.get("version").getAsLong();
-                        if (lv >= 0 && lv != loadedVersion()) {
-                            final long t0 = System.nanoTime();
-                            m = models.load(meta, ObservationEncoder.ENCODER_VERSION); // sha256 + encoder_version checked
-                            tb = deckSet == null || fixed != null ? null : deckSet.tables(meta);
-                            ops = playable(fixed != null ? fixed : opponents(meta), oppDecks, tb);
-                            for (Opponent o : List.copyOf(ops)) { // frozen pool models: reuse loaded ones, load new ones
-                                if (!o.model() || fz.containsKey(o.file())) {
-                                    continue;
-                                }
-                                Loaded l = frozen.get(o.file());
-                                if (l == null) {
-                                    try {
-                                        l = new Loaded(models.loadFile(o.file(), o.sha256(), o.version()));
-                                    } catch (IOException | RuntimeException e) {
-                                        loadErrors.incrementAndGet();
-                                        System.err.println("opponent " + o.name() + " from " + models.describe() + ": " + e);
-                                        ops.remove(o);
-                                        continue;
-                                    }
-                                }
-                                fz.put(o.file(), l);
-                            }
-                            lastLoadMs = (System.nanoTime() - t0) / 1_000_000;
-                        }
-                    } catch (java.io.IOException e) {
+                    try {
+                        loadOnce();
+                    } catch (IOException e) {
                         loadErrors.incrementAndGet();
                         System.err.println("model source " + models.describe() + ": " + e);
-                    }
-                    if (m != null) {
-                        loads.incrementAndGet();
-                        final Loaded l = new Loaded(m);
-                        final List<Loaded> old = new ArrayList<>();
-                        synchronized (this) {
-                            if (done) { // closed while loading
-                                old.add(l);
-                                for (Map.Entry<String, Loaded> e : fz.entrySet()) {
-                                    if (frozen.get(e.getKey()) != e.getValue()) {
-                                        old.add(e.getValue());
-                                    }
-                                }
-                            } else {
-                                if (current != null) {
-                                    old.add(current);
-                                }
-                                for (Map.Entry<String, Loaded> e : frozen.entrySet()) {
-                                    if (!fz.containsKey(e.getKey())) {
-                                        old.add(e.getValue());
-                                    }
-                                }
-                                current = l;
-                                frozen = fz;
-                                opponents = ops.isEmpty() ? List.of(Opponent.SELF) : List.copyOf(ops);
-                                tables = tb;
-                                onCurrent = 0;
-                                notifyAll();
-                            }
-                        }
-                        for (Loaded o : old) {
-                            o.release();
-                        }
-                        continue;
                     }
                     synchronized (this) {
                         if (!done) {
@@ -1161,6 +1437,7 @@ final class SelfPlay {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } catch (Throwable e) {
+                loadErrors.incrementAndGet();
                 fail(e);
             }
         }
@@ -1177,6 +1454,7 @@ final class SelfPlay {
                 old.addAll(frozen.values());
                 current = null;
                 frozen = new HashMap<>();
+                frozenMetadata = new HashMap<>();
             }
             for (Loaded l : old) {
                 l.release();

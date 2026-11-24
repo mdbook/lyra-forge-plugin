@@ -21,6 +21,7 @@ import forge.game.GameEntity;
 import forge.game.GameObject;
 import forge.game.ability.AbilityUtils;
 import forge.game.ability.ApiType;
+import forge.game.ability.effects.CharmEffect;
 import forge.game.keyword.Keyword;
 import forge.game.spellability.AlternativeCost;
 import forge.game.player.DelayedReveal;
@@ -47,6 +48,7 @@ import forge.game.player.PlaySpellAbility;
 import forge.game.player.Player;
 import forge.game.player.PlayerActionConfirmMode;
 import forge.game.player.PlayerController;
+import forge.game.replacement.ReplacementEffect;
 import forge.game.spellability.AbilitySub;
 import forge.game.spellability.OptionalCostValue;
 import forge.game.spellability.SpellAbility;
@@ -120,6 +122,8 @@ public class PlayerControllerExternal extends SeatInstruments {
     private LegalActions.Action pending;
     private SpellAbility pendingAiSa;
     private final Set<SpellAbility> failedThisWindow = new HashSet<>();
+    /** The last decision asked while playing a chosen action: the failure note reports how far the play got. */
+    private String lastChosenAsk;
     private final LoopGuard loopGuard = new LoopGuard();
     private int lastLandEligibleTurn = -1;
     private int lastLandPlayedTurn = -1;
@@ -133,6 +137,14 @@ public class PlayerControllerExternal extends SeatInstruments {
     public PlayerControllerExternal(Game game, Player p, LobbyPlayer lp, DecisionOracle oracle, int seat,
                                     Exposure exposure, Watchdog watchdog, GameRecord record, SeatStats stats,
                                     Control control) {
+        this(game, p, lp, oracle, seat, exposure, watchdog, record, stats, control,
+                mtgai.encode.ObservationProfile.ENCODER10);
+    }
+
+    /** Explicit observation profile seam; existing callers remain encoder10. No model admission/routing change. */
+    public PlayerControllerExternal(Game game, Player p, LobbyPlayer lp, DecisionOracle oracle, int seat,
+                                    Exposure exposure, Watchdog watchdog, GameRecord record, SeatStats stats,
+                                    Control control, mtgai.encode.ObservationProfile profile) {
         super(game, p, lp);
         this.control = control == null ? Control.NONE : control;
         // a group whose flag is off keeps its callback AI-answered: count it as delegated, as before the override existed
@@ -157,7 +169,7 @@ public class PlayerControllerExternal extends SeatInstruments {
         this.delegationStats = stats;
         ((CountingAiController) getAi()).owner = this;
         final CardVocab vocab = oracle.observationVocab();
-        this.encoder = vocab == null ? null : new ObservationEncoder(vocab, p);
+        this.encoder = vocab == null ? null : new ObservationEncoder(vocab, p, profile);
         oracle.attach(this);
     }
 
@@ -251,6 +263,9 @@ public class PlayerControllerExternal extends SeatInstruments {
     /** Sends one request to the oracle, records it, returns the chosen index. */
     private int ask(DecisionKind kind, List<Candidate> cands, IntSupplier aiHint, String context) {
         watchdog.onDecision(getGame());
+        if (playingChosen > 0) {
+            lastChosenAsk = kind + " " + context + " (" + cands.size() + " cands)"; // names the stage of a failed play
+        }
         if (cands.size() == 1) {
             stats.forcedSingle++; // one legal answer: not a decision, never sent to the oracle
             return 0;
@@ -645,6 +660,7 @@ public class PlayerControllerExternal extends SeatInstruments {
         final int poolBefore = player.getManaPool().totalMana();
         sa.resetTargets(); // a probing pass may have left targets behind; the pipeline re-chooses them
         final boolean ok;
+        lastChosenAsk = null;
         playingChosen++;
         try {
             ok = PlaySpellAbility.playSpellAbility(this, player, sa);
@@ -692,7 +708,8 @@ public class PlayerControllerExternal extends SeatInstruments {
             stats.activationFailures++;
             failedThisWindow.add(sa);
             stats.note("activation failed: " + (action != null ? action.label : sa.toString()) + " @turn "
-                    + getGame().getPhaseHandler().getTurn() + " " + phaseName());
+                    + getGame().getPhaseHandler().getTurn() + " " + phaseName() + " | last ask: "
+                    + (lastChosenAsk == null ? "none" : lastChosenAsk));
         }
         return ok;
     }
@@ -1362,16 +1379,27 @@ public class PlayerControllerExternal extends SeatInstruments {
         final List<AbilitySub> chosen = new ArrayList<>();
         final List<AbilitySub> aiPlan = new ArrayList<>();
         final boolean[] planned = {false};
+        // spree / tiered: each mode adds its ModeCost, so only offer modes the mana can still pay for (a mode
+        // past it made the cast fail after the choice: Final Showdown, Lively Dirge, Fire Magic)
+        final boolean priced = sa.getSubAbility() == null && possible.stream().anyMatch(m -> m.hasParam("ModeCost"));
         while (chosen.size() < num) {
             final List<Candidate> cands = new ArrayList<>();
             final boolean canStop = chosen.size() >= min;
             if (canStop) {
                 cands.add(DONE);
             }
+            final List<Candidate> unpriced = new ArrayList<>();
             for (AbilitySub m : possible) {
                 if (allowRepeat || !chosen.contains(m)) {
-                    cands.add(new Candidate(Candidate.Type.MODE, m.getDescription(), m));
+                    final Candidate c = new Candidate(Candidate.Type.MODE, m.getDescription(), m);
+                    unpriced.add(c);
+                    if (!priced || modeAffordable(sa, chosen, m)) {
+                        cands.add(c);
+                    }
                 }
+            }
+            if (!canStop && cands.isEmpty()) {
+                cands.addAll(unpriced); // nothing affordable and a mode is required: the old behaviour, the cast fails
             }
             if (cands.isEmpty() || (canStop && cands.size() == 1)) {
                 break;
@@ -1396,6 +1424,18 @@ public class PlayerControllerExternal extends SeatInstruments {
         return chosen;
     }
 
+    /** Whether the cast stays payable with {@code m} added to {@code chosen} (the trial chain is undone). */
+    private boolean modeAffordable(SpellAbility sa, List<AbilitySub> chosen, AbilitySub m) {
+        final List<AbilitySub> trial = new ArrayList<>(chosen);
+        trial.add(m);
+        CharmEffect.chainAbilities(sa, trial);
+        try {
+            return ComputerUtilCost.canPayCost(sa, player, false);
+        } finally {
+            sa.setSubAbility(null);
+        }
+    }
+
     @Override
     public Integer announceRequirements(SpellAbility ability, int min, int max, String announce) {
         if (guard()) {
@@ -1406,9 +1446,26 @@ public class PlayerControllerExternal extends SeatInstruments {
         final CostPartMana mana = cost == null ? null : cost.getCostMana();
         if ("X".equalsIgnoreCase(announce) && mana != null && mana.getAmountOfX() > 0) {
             final int left = ComputerUtilMana.determineLeftoverMana(ability, player, ability.isTrigger());
-            hi = Math.min(hi, left / mana.getAmountOfX());
+            hi = Math.min(hi, left); // The helper already returns the largest payable X.
         }
         hi = Math.max(min, Math.min(hi, min + DecisionRequest.CANDIDATE_CAP - 1));
+        if ("X".equalsIgnoreCase(announce) && cost != null && cost.getCostParts().stream()
+                .anyMatch(p -> !(p instanceof CostPartMana) && "X".equals(p.getAmount()))) {
+            // X in a non-mana part (pay X life: Toxic Deluge; exile X cards: Winter): cap at the largest payable X,
+            // an unpayable X made the activation fail after the choice
+            final Integer prev = ability.getXManaCostPaid();
+            try {
+                while (hi > min) {
+                    ability.setXManaCostPaid(hi);
+                    if (ComputerUtilCost.canPayCost(ability, player, false)) {
+                        break;
+                    }
+                    hi--;
+                }
+            } finally {
+                ability.setXManaCostPaid(prev);
+            }
+        }
         final List<Candidate> cands = new ArrayList<>();
         for (int v = min; v <= hi; v++) {
             cands.add(new Candidate(Candidate.Type.NUMBER, announce + "=" + v, v));
@@ -1446,6 +1503,16 @@ public class PlayerControllerExternal extends SeatInstruments {
         return ask(DecisionKind.CONFIRM_ACTION, cands,
                 () -> super.confirmAction(sa, mode, message, options, cardToShow, params) ? 1 : 0,
                 (mode == null ? "" : mode + ": ") + message) == 1;
+    }
+
+    @Override
+    public boolean confirmReplacementEffect(ReplacementEffect effect, SpellAbility sa, GameEntity affected, String question) {
+        if (guard() || !effect.hasParam("CommanderMoveReplacement")) {
+            return super.confirmReplacementEffect(effect, sa, affected, question);
+        }
+        final List<Candidate> cands = List.of(Candidate.of(Candidate.Type.NO, "no"), Candidate.of(Candidate.Type.YES, "yes"));
+        return ask(DecisionKind.CONFIRM_ACTION, cands,
+                () -> super.confirmReplacementEffect(effect, sa, affected, question) ? 1 : 0, question) == 1;
     }
 
     /**

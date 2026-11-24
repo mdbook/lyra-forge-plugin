@@ -110,6 +110,11 @@ final class HumanGameLog {
         }
     }
 
+    /** The Neural seat (model + vocab) this game's log was opened for. */
+    NeuralSeat seat() {
+        return seat;
+    }
+
     /** The log of {@code game} if a Neural seat already opened one, else null (never creates). */
     static HumanGameLog existing(Game game) {
         synchronized (OPEN) {
@@ -285,7 +290,7 @@ final class HumanGameLog {
             decisionLines.setLength(0);
             where = "saved to " + dir.resolve(NeuralSeat.GAMES_FILE);
         }
-        if (keep) {
+        if (keep && !seat.brawl()) { // the intake takes Pauper encoder-10 trajectories only; Brawl keeps the local row
             try {
                 saveAndUpload(row, winner, versions, o == null);
             } catch (Throwable t) {

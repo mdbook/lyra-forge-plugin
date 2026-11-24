@@ -61,7 +61,12 @@ final class ExternalCostDecision extends AiCostDecision {
     @Override
     public PaymentDecision visit(CostExile cost) {
         final String t = cost.getType();
-        if (!routed(cost) || t.equals("All") || t.equals("OriginalHost") || t.contains("+") || t.contains("FromTopGrave")
+        // A single other card of a color in hand is an ordinary validity-filtered pick (e.g. Force of Will).
+        // Admit only this bounded conjunction; unrelated compound/aggregate exile costs still belong to Forge.
+        final boolean coloredOtherInHand = cost.from.size() == 1 && cost.from.contains(ZoneType.Hand)
+                && "1".equals(cost.getAmount()) && t.matches("Card\\.(White|Blue|Black|Red|Green)\\+Other");
+        if (!routed(cost) || t.equals("All") || t.equals("OriginalHost") || (t.contains("+") && !coloredOtherInHand)
+                || t.contains("FromTopGrave")
                 || cost.zoneRestriction != 1 || cost.from.contains(ZoneType.Library)) {
             return super.visit(cost);
         }

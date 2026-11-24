@@ -41,9 +41,18 @@ public final class TrajectoryWriter {
      */
     public static final int HUMAN = 32;
     private static final int[] CAPS = {192, 28, 32, mtgai.encode.ObservationEncoder.HIST_RECORD, 64};
+    private static final int[] ENCODER11_CAPS = {192, 116, 100, 32, 64};
     private static final int ORC_CAP = 64;
 
     private TrajectoryWriter() {
+    }
+
+    /** Wire caps in OBJECTS/LIB/OPP/HIST/CAND order; a defensive copy, not model admission. */
+    public static int[] capsForEncoder(int encoderVersion) {
+        if (encoderVersion < 0 || encoderVersion > 11) {
+            throw new IllegalArgumentException("unsupported encoderVersion " + encoderVersion);
+        }
+        return (encoderVersion == 11 ? ENCODER11_CAPS : CAPS).clone();
     }
 
     /** Chunk header fields; hashes are raw bytes (20 / 32 / 32), zero-padded if shorter. */
@@ -93,6 +102,7 @@ public final class TrajectoryWriter {
     }
 
     public static byte[] chunk(int schema, Header h, List<Step> steps) {
+        final int[] caps = capsForEncoder(h.encoderVersion());
         if (schema < 1 || schema > 3) {
             throw new IllegalArgumentException("schema " + schema);
         }
@@ -118,9 +128,15 @@ public final class TrajectoryWriter {
             final Observation o = s.obs();
             final int[] n = {o.nObj(), o.nLib(), o.nOpp(), o.nHist(), o.nCand()};
             for (int i = 0; i < n.length; i++) {
-                if (n[i] > CAPS[i]) {
-                    throw new IllegalArgumentException("section " + i + ": " + n[i] + " > cap " + CAPS[i]);
+                if (n[i] > caps[i]) {
+                    throw new IllegalArgumentException("section " + i + ": " + n[i] + " > cap " + caps[i]);
                 }
+            }
+            if (h.encoderVersion() == 11 && (o.obj().length % Observation.OBJ != 0
+                    || o.lib().length % Observation.OBJ != 0 || o.opp().length % Observation.OBJ != 0
+                    || o.hist().length % Observation.HIST != 0 || o.cand().length % Observation.CAND != 0
+                    || (schema >= 2 && o.orc().length % Observation.OBJ != 0))) {
+                throw new IllegalArgumentException("encoder11 section contains a partial row");
             }
             final int nc = n[4];
             if (nc < 1 || s.action() < 0 || s.action() >= nc || (nc < 64 && s.mask() >>> nc != 0)

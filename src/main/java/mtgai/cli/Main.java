@@ -110,7 +110,7 @@ public final class Main {
         out.println("  vocab          DIR [DIR...] --out FILE    (CardVocab: sorted card-name union of the .dck files)");
         out.println("  selfplay       --models DIR --out DIR --vocab FILE -d A.dck,B.dck [--worker-id 0] [--games-per-version 32]"
                 + " [--vs random] [--eval-out rows.jsonl] [--max-games N] [--seed-base S] [--game-start G]"
-                + " [--threads N | host=N,...,*=N] [--poll-ms 200] [--eval-greedy true]"
+                + " [--threads N | host=N,...,*=N] [--poll-ms 200] [--eval-greedy true] [--learner-pilot forge-default]"
                 + "   ({host} {worker} in paths are substituted)");
         out.println("                 streaming: --out tcp://HOST:5555 (ZMQ PUSH)  --models http://HOST:8765/  --metrics-port 9400"
                 + "  --records games.jsonl  --decision-log FILE  --max-wedged 1");
@@ -184,10 +184,11 @@ public final class Main {
             case "random" -> RandomOracle::new;
             case "delegating" -> DelegatingOracle::new;
             case "teacher" -> () -> new TeacherOracle(null);
-            case "forge-default", "forge", "default", "forge-cautious", "forge-reckless", "forge-experimental" -> null;
+            case "forge-default", "forge", "default", "forge-cautious", "forge-reckless", "forge-experimental",
+                    "forge-brawl", "forge-brawl-cache" -> null;
             default -> throw new IllegalArgumentException("unknown agent: " + name
                     + " (random | delegating | teacher | forge-default | forge-cautious | forge-reckless"
-                    + " | forge-experimental | pimc-<budget>[-random|-forge])");
+                    + " | forge-experimental | forge-brawl | forge-brawl-cache | pimc-<budget>[-random|-forge])");
         };
     }
 
@@ -215,6 +216,13 @@ public final class Main {
         return f.endsWith(".dck") ? f.substring(0, f.length() - 4) : f;
     }
 
+    /** Brawl games load a brawl11 model (registry + cardfeat identity checked, as in selfplay); else pauper10. */
+    static mtgai.onnx.ModelAdmission admission(Args a) throws IOException {
+        return "brawl".equals(a.get("--format"))
+                ? mtgai.onnx.ModelAdmission.brawl11(Path.of(a.req("--vocab")), Path.of(a.req("--cardfeat")))
+                : mtgai.onnx.ModelAdmission.pauper10();
+    }
+
     static HeadlessMatch.Config baseConfig(Args a) {
         final HeadlessMatch.Config c = new HeadlessMatch.Config();
         c.turnCap = a.intOr("--turn-cap", 60);
@@ -224,6 +232,11 @@ public final class Main {
         c.crashDir = Path.of(a.getOr("--crash-dir", "data/crashes"));
         if (a.get("--control") != null) { // encoder 8 decision groups (default: -Dmtgai.control)
             c.control = mtgai.controller.Control.parse(a.get("--control"));
+        }
+        if ("brawl".equals(a.get("--format"))) { // bench/play a Brawl game (commander zone, 25 life); default Constructed
+            ForgeBootstrap.get(); // GameType initialisation reads the Localizer
+            c.gameType = forge.game.GameType.Brawl;
+            c.observationProfile = mtgai.encode.ObservationProfile.ENCODER11; // same controller path as brawl selfplay
         }
         return c;
     }
@@ -256,7 +269,7 @@ public final class Main {
         final int threads = a.intOr("--threads", 1);
         DecisionBatcher batcher = null;
         if (a.get("--model") != null) {
-            final OnnxOracle.Model model = new OnnxOracle.Model(Path.of(a.get("--model")));
+            final OnnxOracle.Model model = new OnnxOracle.Model(Path.of(a.get("--model")), admission(a));
             model.reload();
             final int maxBatch = a.intOr("--batch", 0);
             final DecisionBatcher b = maxBatch > 0 ? new DecisionBatcher(model, maxBatch, a.intOr("--batch-wait-us", 2000),
@@ -452,11 +465,11 @@ public final class Main {
 
     // ------------------------------------------------------------------ play
 
-    static int play(Args a) {
+    static int play(Args a) throws IOException {
         final String modelDir = a.get("--onnx") != null ? a.get("--onnx") : a.get("--model");
         OnnxOracle.Model model = null;
         if (modelDir != null) {
-            model = new OnnxOracle.Model(Path.of(modelDir));
+            model = new OnnxOracle.Model(Path.of(modelDir), admission(a));
             model.reload();
             final OnnxOracle.Model m = model;
             final mtgai.encode.CardVocab vocab = mtgai.encode.CardVocab.load(Path.of(a.req("--vocab")));

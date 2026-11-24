@@ -14,6 +14,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -23,9 +24,16 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.stream.Stream;
 
+import forge.ai.LobbyPlayerAi;
 import forge.card.CardRules;
+import forge.deck.Deck;
+import forge.game.Game;
+import forge.game.GameRules;
+import forge.game.GameType;
+import forge.game.Match;
 import forge.game.card.Card;
 import forge.game.card.CardFactory;
+import forge.game.player.RegisteredPlayer;
 import forge.item.PaperCard;
 import forge.item.PaperToken;
 import mtgai.bootstrap.ForgeBootstrap;
@@ -109,14 +117,24 @@ public final class CardFeatures {
         }
     }
 
-    private static final java.util.concurrent.atomic.AtomicInteger NEXT_ID = new java.util.concurrent.atomic.AtomicInteger(1);
-
     /**
-     * A card through {@code CardFactory} with no owner and no game. The id must be >= 0: CardFactory builds a face's
-     * SVars, triggers, statics, replacements, keywords and abilities only for non-negative ids (negative = view-only).
+     * Build in an unstarted, empty game: CardFactory's view initialization evaluates dynamic special mana
+     * (e.g. EachColorAmong_Valid), which needs a real game and controller even for static script extraction.
+     * Use a fresh context per card so no zones or tracked views accumulate across the pool. No game is played and
+     * the card is never put on a battlefield; CardAtoms still reads the script parameters, not the evaluated mana.
+     * The game allocates a non-negative id (negative ids would omit the face's live traits).
      */
     static Card card(forge.item.IPaperCard pc) {
-        return CardFactory.getCard(pc, null, NEXT_ID.getAndIncrement(), null);
+        ForgeBootstrap.get(); // GameType / Match require the resource bootstrap first.
+        final List<RegisteredPlayer> players = List.of(
+                new RegisteredPlayer(new Deck("cardfeatures-0")).setPlayer(new LobbyPlayerAi("cardfeatures-0", null)),
+                new RegisteredPlayer(new Deck("cardfeatures-1")).setPlayer(new LobbyPlayerAi("cardfeatures-1", null)));
+        final GameRules rules = new GameRules(GameType.Constructed);
+        rules.setAppliedVariants(EnumSet.of(GameType.Constructed));
+        rules.setGamesPerMatch(1);
+        final Game game = new Match(rules, players, "cardfeatures").createGame();
+        game.setNoGUIUser();
+        return CardFactory.getCard(pc, game.getRegisteredPlayers().getFirst(), game);
     }
 
     /** A named card's bag (its first printing). */

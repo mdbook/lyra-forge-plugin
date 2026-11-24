@@ -18,6 +18,7 @@ import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 import forge.deck.Deck;
+import forge.deck.DeckSection;
 import forge.game.Game;
 import forge.game.GameEndReason;
 import forge.game.GameLogEntry;
@@ -34,6 +35,7 @@ import mtgai.controller.LobbyPlayerExternal;
 import mtgai.controller.PlayerControllerExternal;
 import mtgai.controller.SeatStats;
 import mtgai.decision.DecisionOracle;
+import mtgai.encode.ObservationProfile;
 
 /**
  * Runs one seeded two-player game headless: two decks, two seats (external policy or stock
@@ -62,6 +64,8 @@ public final class HeadlessMatch {
         public PlayerControllerExternal.Exposure exposure = PlayerControllerExternal.Exposure.COLLAPSED;
         /** Encoder 8 decision groups the external seats own (default: system property {@code mtgai.control}, unset = none). */
         public mtgai.controller.Control control = mtgai.controller.Control.fromSystemProperty();
+        /** Explicit observation semantics, independent of game type. Legacy callers remain encoder 10. */
+        public ObservationProfile observationProfile = ObservationProfile.ENCODER10;
         public long stackBytes = 8L << 20;
         /** null: no crash bundles. */
         public Path crashDir;
@@ -128,6 +132,20 @@ public final class HeadlessMatch {
     public static Result play(Config cfg) {
         ForgeBootstrap.get();
         final GameType gameType = cfg.gameType == null ? GameType.Constructed : cfg.gameType;
+        if (cfg.observationProfile == null) {
+            throw new IllegalArgumentException("observation profile is required");
+        }
+        if (cfg.observationProfile == ObservationProfile.ENCODER11) {
+            if (gameType != GameType.Brawl || cfg.seats.length != 2) {
+                throw new IllegalArgumentException("brawl11 requires GameType.Brawl and exactly two players");
+            }
+            for (Seat s : cfg.seats) {
+                if (s == null || !s.deck().has(DeckSection.Commander)
+                        || s.deck().get(DeckSection.Commander).countAll() != 1) {
+                    throw new IllegalArgumentException("brawl11 requires one declared commander per seat");
+                }
+            }
+        }
         final Result res = new Result();
         res.seed = cfg.seed;
         final Watchdog watchdog = new Watchdog(cfg.turnCap, cfg.decisionCap, cfg.wallCapMillis);
@@ -143,9 +161,12 @@ public final class HeadlessMatch {
             res.decks[i] = s.deckName();
             oracles[i] = cfg.oracles != null && cfg.oracles[i] != null ? cfg.oracles[i]
                     : s.oracle() == null ? null : s.oracle().get();
-            // stock-AI seat named forge-cautious / -reckless / -experimental: that Forge personality; else "Default"
+            // stock-AI seat: its Forge personality (FORGE_PROFILES, must be loaded); an oracle seat: "Default"
             lobby[i] = new LobbyPlayerExternal("s" + i + "-" + s.agent(), oracles[i], i, cfg.exposure, watchdog,
-                    record, res.stats[i], oracles[i] == null ? LobbyPlayerExternal.profileFor(s.agent()) : "Default");
+                    record, res.stats[i], oracles[i] == null
+                            ? LobbyPlayerExternal.requireLoadedProfile(LobbyPlayerExternal.profileFor(s.agent()))
+                            : "Default",
+                    cfg.observationProfile);
             lobby[i].control(cfg.control);
             final Handicap h = cfg.handicaps == null ? null : cfg.handicaps[i];
             lobby[i].handicap(h); // MULL6 / DRAW: answered by the seat's controller

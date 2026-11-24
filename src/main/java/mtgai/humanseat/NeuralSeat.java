@@ -39,12 +39,17 @@ public final class NeuralSeat {
     public static final String VOCAB_FILE = "cardvocab-v1.txt";
     /** The all-cards (encoder 9) registry; preferred over {@link #VOCAB_FILE} when the directory has it. */
     public static final String REGISTRY_FILE = "registry.tsv";
+    /** brawl11 card-feature table, shipped beside {@link #REGISTRY_FILE} in the Brawl seat directory. */
+    public static final String CARDFEAT_FILE = "cardfeat.bin.gz";
+    /** The brawl11 seat directory for Brawl games (default {@code neural-brawl}); absent = the Default Forge AI. */
+    public static final String BRAWL_DIR_PROPERTY = "mtgai.neural.brawl.dir";
     /** Directory for the per-game rows + decision lines; empty = don't write files. */
     public static final String GAMES_PROPERTY = "mtgai.neural.games";
     public static final String GAMES_FILE = "games.jsonl";
     public static final String DECISIONS_FILE = "decisions.jsonl";
 
     private static NeuralSeat instance;
+    private static NeuralSeat brawlInstance;
     /** Policy decisions answered by the model since JVM start (all games; forced single answers excluded). */
     public static final AtomicLong DECISIONS = new AtomicLong();
 
@@ -55,24 +60,37 @@ public final class NeuralSeat {
     private final Path dir;
     private final String file;
     private final String sha256;
+    private final mtgai.encode.ObservationProfile profile;
+    private final boolean brawl;
 
-    private NeuralSeat(Path dir) throws IOException {
+    private NeuralSeat(Path dir, boolean brawl) throws IOException {
         this.dir = dir;
         if (!Files.isDirectory(dir)) {
-            throw new IllegalStateException("no neural model directory " + dir.toAbsolutePath() + " (-D" + DIR_PROPERTY + ")");
+            throw new IllegalStateException("no neural model directory " + dir.toAbsolutePath() + " (-D"
+                    + (brawl ? BRAWL_DIR_PROPERTY : DIR_PROPERTY) + ")");
         }
         final ModelSource src = new ModelSource.Dir(dir);
         final JsonObject meta = src.latest();
         if (meta == null) {
             throw new IllegalStateException("no latest.json in " + dir.toAbsolutePath());
         }
-        this.model = src.load(meta, ObservationEncoder.ENCODER_VERSION);
+        requireSupportedProfile(meta, brawl);
+        this.brawl = brawl;
+        if (brawl) {
+            final mtgai.onnx.ModelAdmission admission = mtgai.onnx.ModelAdmission.brawl11(dir.resolve(REGISTRY_FILE),
+                    dir.resolve(CARDFEAT_FILE));
+            this.model = src.load(meta, admission);
+            this.profile = admission.profile();
+        } else {
+            this.model = src.load(meta, ObservationEncoder.ENCODER_VERSION);
+            this.profile = mtgai.encode.ObservationProfile.ENCODER10;
+        }
         this.vocab = CardVocab.load(dir.resolve(vocabFile(dir)));
         this.greedy = Boolean.parseBoolean(System.getProperty("mtgai.neural.greedy", "true"));
         this.log = Boolean.getBoolean("mtgai.neural.log");
         this.file = meta.get("file").getAsString();
         this.sha256 = meta.has("sha256") ? meta.get("sha256").getAsString() : null;
-        if (!System.getProperty(GAMES_PROPERTY, "userdata/mtgai-games").isBlank()) {
+        if (!brawl && !System.getProperty(GAMES_PROPERTY, "userdata/mtgai-games").isBlank()) {
             // deliver games a previous run could not send (no-op unless -Dmtgai.neural.upload is set); never blocks
             GameUpload.flushAsync(Path.of(System.getProperty(GAMES_PROPERTY, "userdata/mtgai-games"), "traj"),
                     "package=" + System.getProperty("mtgai.package", "dev") + "; model=v" + model.version() + " " + file
@@ -80,7 +98,24 @@ public final class NeuralSeat {
         }
         System.out.printf(Locale.ROOT, "[mtg-ai] neural seat: model v%d (%s, sha256 %s), encoder %d, %s, from %s%n",
                 model.version(), file, sha256 == null ? "?" : sha256.substring(0, Math.min(12, sha256.length())),
-                ObservationEncoder.ENCODER_VERSION, greedy ? "greedy" : "sampled", dir.toAbsolutePath());
+                model.encoder(), greedy ? "greedy" : "sampled", dir.toAbsolutePath());
+    }
+
+    /**
+     * Each seat directory holds one profile: {@code -Dmtgai.neural.dir} pauper10 (the signed channel), {@code
+     * -Dmtgai.neural.brawl.dir} brawl11. A model in the wrong directory is refused. Returns whether the model is brawl11.
+     */
+    static boolean requireSupportedProfile(JsonObject meta, boolean expectBrawl) {
+        final boolean brawl = meta.has("encoder_version") && meta.get("encoder_version").getAsInt() == 11
+                || meta.has("observation_profile") && "brawl11".equals(meta.get("observation_profile").getAsString());
+        if (brawl && !expectBrawl) {
+            throw new IllegalStateException("brawl11 model in the Pauper seat directory (-D" + DIR_PROPERTY
+                    + "); it belongs in -D" + BRAWL_DIR_PROPERTY);
+        }
+        if (!brawl && expectBrawl) {
+            throw new IllegalStateException("-D" + BRAWL_DIR_PROPERTY + " holds a model that is not brawl11");
+        }
+        return brawl;
     }
 
     /** The card id file of a seat directory: the all-cards registry if shipped (Brawl, commanders), else the v1 vocab. */
@@ -92,12 +127,34 @@ public final class NeuralSeat {
     public static synchronized NeuralSeat get() {
         if (instance == null) {
             try {
-                instance = new NeuralSeat(Path.of(System.getProperty(DIR_PROPERTY, "neural")));
+                instance = new NeuralSeat(Path.of(System.getProperty(DIR_PROPERTY, "neural")), false);
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
         }
         return instance;
+    }
+
+    /** The Brawl seat directory: {@code -Dmtgai.neural.brawl.dir}, default {@code neural-brawl} (beside {@code neural}). */
+    static Path brawlDir() {
+        return Path.of(System.getProperty(BRAWL_DIR_PROPERTY, "neural-brawl"));
+    }
+
+    /** The JVM's brawl11 seat, loaded on the first Brawl game; throws if there is none or it cannot be loaded. */
+    public static synchronized NeuralSeat forBrawl() {
+        if (brawlInstance == null) {
+            try {
+                brawlInstance = new NeuralSeat(brawlDir(), true);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+        return brawlInstance;
+    }
+
+    /** Whether this seat plays brawl11 (no human capture, no trajectory upload: the intake is Pauper encoder 10). */
+    public boolean brawl() {
+        return brawl;
     }
 
     public long modelVersion() {
@@ -137,7 +194,9 @@ public final class NeuralSeat {
     /** A fresh policy controller for {@code p} in {@code game} (one per game), as seat {@code seat} (0 or 1). */
     public PlayerControllerExternal controller(Game game, Player p, LobbyPlayer lobby, int seat) {
         try {
-            HumanSeatCapture.installIfEnabled(); // upload consent or -Dmtgai.neural.captureHuman: the human's picks become steps
+            if (!brawl) { // upload consent or -Dmtgai.neural.captureHuman: the human's picks become steps
+                HumanSeatCapture.installIfEnabled();
+            }
         } catch (LinkageError e) {
             // a forge build without HumanDecisionObserver (older mvn install): the Neural seat plays on, no capture
             System.err.println("[mtgai] human-seat capture unavailable: " + e);
@@ -156,6 +215,6 @@ public final class NeuralSeat {
         }
         return new PlayerControllerExternal(game, p, lobby, oracle, seat, PlayerControllerExternal.Exposure.COLLAPSED,
                 new Watchdog(0, 0, 0), record, new SeatStats(), // encoder 8 groups: -Dmtgai.control (unset = none)
-                mtgai.controller.Control.fromSystemProperty());
+                mtgai.controller.Control.fromSystemProperty(), profile);
     }
 }

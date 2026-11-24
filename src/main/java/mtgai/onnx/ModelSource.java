@@ -8,10 +8,7 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
-import java.util.HexFormat;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -39,9 +36,8 @@ public interface ModelSource {
 
     /**
      * Fetches and verifies the model {@code latest.json} names and builds its session. Throws
-     * {@link IllegalStateException} on an {@code encoder_version} other than {@code encoderVersion} (or an older one its
-     * observations are exact input for, {@link mtgai.encode.ObservationEncoder#runs}: an encoder-9 model on the
-     * encoder-10 jar) or a sha256 mismatch; null if nothing is published.
+     * {@link IllegalStateException} on incompatible metadata or a sha256 mismatch; null if nothing is published.
+     * The legacy overload admits only encoder 10; encoder 11 needs explicit local provenance.
      */
     default OnnxOracle.Model load(int encoderVersion) throws IOException {
         return load(latest(), encoderVersion);
@@ -49,16 +45,26 @@ public interface ModelSource {
 
     /** {@link #load(int)} for an already-read {@code latest.json} ({@code meta}; null = nothing published). */
     default OnnxOracle.Model load(JsonObject meta, int encoderVersion) throws IOException {
+        return load(meta, ModelAdmission.legacy(encoderVersion));
+    }
+
+    default OnnxOracle.Model load(JsonObject meta, ModelAdmission admission) throws IOException {
         if (meta == null) {
             return null;
         }
-        final long v = meta.get("version").getAsLong();
-        final int ev = meta.get("encoder_version").getAsInt();
-        if (!mtgai.encode.ObservationEncoder.runs(ev, encoderVersion)) { // equal, or an older one it reads exactly
-            throw new IllegalStateException("refusing model v" + v + " from " + describe() + ": encoder_version " + ev
-                    + " != encoder " + encoderVersion);
+        final byte[] bytes = verifiedBytes(meta, admission);
+        return new OnnxOracle.Model(meta.get("version").getAsLong(), bytes)
+                .encoder(admission.profile().version());
+    }
+
+    /** Full sidecar and byte verification without ORT allocation (not needed again for an installed immutable identity). */
+    default byte[] verifiedBytes(JsonObject meta, ModelAdmission admission) throws IOException {
+        admission.validate(meta);
+        final byte[] bytes = fetch(meta.get("file").getAsString());
+        if (!ModelAdmission.sha256(bytes).equals(meta.get("sha256").getAsString())) {
+            throw new IllegalStateException("sha256 mismatch for model from " + describe());
         }
-        return loadFile(meta.get("file").getAsString(), meta.get("sha256").getAsString(), v).encoder(ev);
+        return bytes;
     }
 
     /**
@@ -66,17 +72,17 @@ public interface ModelSource {
      * named in {@code latest.json}'s {@code opponents}, or the current model via {@link #load}.
      */
     default OnnxOracle.Model loadFile(String file, String sha256, long version) throws IOException {
-        final byte[] bytes = fetch(file);
-        final String sha;
-        try {
-            sha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
-        }
-        if (!sha.equals(sha256)) {
-            throw new IllegalStateException("sha256 mismatch for model v" + version + " " + file + " from " + describe());
-        }
-        return new OnnxOracle.Model(version, bytes);
+        final JsonObject meta = new JsonObject();
+        meta.addProperty("file", file);
+        meta.addProperty("sha256", sha256);
+        meta.addProperty("version", version);
+        meta.addProperty("encoder_version", 10); // legacy fixed files are explicitly Pauper10, never inherited Brawl11
+        return load(meta, ModelAdmission.pauper10());
+    }
+
+    /** A fixed file with its own complete sidecar (never inherits the current model's profile). */
+    default OnnxOracle.Model loadFile(JsonObject meta, ModelAdmission admission) throws IOException {
+        return load(meta, admission);
     }
 
     /** {@code http(s)://...} = {@link Http}; anything else = a {@link Dir}. */

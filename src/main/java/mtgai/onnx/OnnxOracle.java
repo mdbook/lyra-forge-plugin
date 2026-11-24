@@ -5,9 +5,6 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -77,6 +74,14 @@ public final class OnnxOracle implements DecisionOracle {
     }
 
     @Override
+    public void attach(mtgai.controller.PlayerControllerExternal controller) {
+        if (controller.encoder() == null || controller.encoder().profile().version() != model.encoder()) {
+            throw new IllegalStateException("neural seat's actual observation profile does not match model encoder "
+                    + model.encoder());
+        }
+    }
+
+    @Override
     public void onGameStart(long seed, int seat) {
         rnd = new Random(seed * 0x9E3779B97F4A7C15L + seat * 7919L + salt);
     }
@@ -136,12 +141,19 @@ public final class OnnxOracle implements DecisionOracle {
     public static final class Model implements AutoCloseable {
         private final OrtEnvironment env = OrtEnvironment.getEnvironment();
         private final Path dir;
+        private final ModelAdmission admission;
         private OrtSession session;
+        private JsonObject installedMetadata;
         private long version = -1;
         private int encoder = ObservationEncoder.ENCODER_VERSION;
 
         public Model(Path dir) {
+            this(dir, ModelAdmission.pauper10());
+        }
+
+        public Model(Path dir, ModelAdmission admission) {
             this.dir = dir;
+            this.admission = java.util.Objects.requireNonNull(admission);
         }
 
         /**
@@ -150,6 +162,7 @@ public final class OnnxOracle implements DecisionOracle {
          */
         public Model(long version, byte[] onnx) {
             this.dir = null;
+            this.admission = ModelAdmission.pauper10();
             this.session = createSession(env, onnx);
             this.version = version;
         }
@@ -169,13 +182,16 @@ public final class OnnxOracle implements DecisionOracle {
             return version;
         }
 
-        /** The model's encoder_version (latest.json; this jar's encoder unless an older compatible one was loaded). */
+        /** The admitted model's encoder_version (10 by default, or explicitly pinned Brawl11). */
         public int encoder() {
             return encoder;
         }
 
         /** Set by the loader from latest.json. */
         public Model encoder(int e) {
+            if (e != 10 && e != 11) {
+                throw new IllegalArgumentException("unsupported encoder " + e);
+            }
             encoder = e;
             return this;
         }
@@ -210,33 +226,29 @@ public final class OnnxOracle implements DecisionOracle {
             if (m == null) {
                 throw new IllegalStateException("no latest.json in " + dir);
             }
-            final int ev = m.get("encoder_version").getAsInt();
-            if (!ObservationEncoder.runs(ev, ObservationEncoder.ENCODER_VERSION)) {
-                throw new IllegalStateException("refusing model v" + m.get("version") + ": encoder_version " + ev
-                        + " != encoder " + ObservationEncoder.ENCODER_VERSION);
-            }
-            encoder = ev;
-            final long v = m.get("version").getAsLong();
-            if (v == version) {
-                return version;
-            }
             try {
-                final byte[] bytes = Files.readAllBytes(dir.resolve(m.get("file").getAsString()));
-                final String sha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
-                if (!sha.equals(m.get("sha256").getAsString())) {
-                    throw new IllegalStateException("sha256 mismatch for " + m.get("file"));
+                final byte[] bytes = new ModelSource.Dir(dir).verifiedBytes(m, admission);
+                if (m.equals(installedMetadata)) {
+                    return version;
                 }
                 final OrtSession next = createSession(env, bytes);
-                if (session != null) {
-                    session.close();
-                }
+                final OrtSession previous = session;
+                // All candidate work succeeded. Publish the session and its metadata together.
                 session = next;
-                version = v;
-                return v;
+                version = m.get("version").getAsLong();
+                encoder = admission.profile().version();
+                installedMetadata = m.deepCopy();
+                if (previous != null) {
+                    try {
+                        previous.close();
+                    } catch (OrtException e) {
+                        // Candidate installation succeeded; a retired-session cleanup error is not a failed admission.
+                        System.err.println("retired ONNX session close failed: " + e);
+                    }
+                }
+                return version;
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
-            } catch (OrtException | NoSuchAlgorithmException e) {
-                throw new IllegalStateException(e);
             }
         }
 

@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.util.List;
 
 import mtgai.decision.DecisionOracle;
+import mtgai.encode.ObservationProfile;
 import mtgai.match.HeadlessMatch;
 import mtgai.ops.DecisionLog;
 import mtgai.ops.GameArchive;
@@ -55,8 +56,12 @@ final class SelfPlayOps implements AutoCloseable {
     }
 
     DecisionOracle wrap(DecisionOracle o, boolean policy, String gameId) {
+        return wrap(o, policy, gameId, ObservationProfile.ENCODER10);
+    }
+
+    DecisionOracle wrap(DecisionOracle o, boolean policy, String gameId, ObservationProfile profile) {
         DecisionOracle w = policy ? new TimedOracle(o, metrics) : o;
-        return decisionLog == null ? w : new DecisionLog(w, decisionLog, gameId);
+        return decisionLog == null ? w : new DecisionLog(w, decisionLog, gameId, profile);
     }
 
     void afterGame(HeadlessMatch.Config c, HeadlessMatch.Result r, int worker, long g, String[] decks, String vocab,

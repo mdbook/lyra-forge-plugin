@@ -15,6 +15,7 @@ import mtgai.decision.Candidate;
 import mtgai.decision.DecisionOracle;
 import mtgai.decision.DecisionRequest;
 import mtgai.decision.DecisionResponse;
+import mtgai.encode.ObservationProfile;
 
 /**
  * Opt-in per-decision debug log: one JSON line per oracle decision with the game id, seat,
@@ -27,12 +28,18 @@ public final class DecisionLog extends ForwardingOracle {
     private static final Gson GSON = new GsonBuilder().serializeNulls().serializeSpecialFloatingPointValues().create();
     private final Writer out;
     private final String game;
+    private final ObservationProfile profile;
     private int n;
 
     public DecisionLog(DecisionOracle inner, Writer out, String game) {
+        this(inner, out, game, ObservationProfile.ENCODER10);
+    }
+
+    public DecisionLog(DecisionOracle inner, Writer out, String game, ObservationProfile profile) {
         super(inner);
         this.out = out;
         this.game = game;
+        this.profile = java.util.Objects.requireNonNull(profile);
     }
 
     @Override
@@ -47,6 +54,8 @@ public final class DecisionLog extends ForwardingOracle {
         final float[] raw = inner.lastOutput();
         final Map<String, Object> m = new LinkedHashMap<>();
         m.put("game", game);
+        m.put("encoder_version", profile.version());
+        m.put("observation_profile", profile == ObservationProfile.ENCODER11 ? "brawl11" : "pauper10");
         m.put("seat", req.seat());
         m.put("n", n++);
         m.put("turn", req.turn());

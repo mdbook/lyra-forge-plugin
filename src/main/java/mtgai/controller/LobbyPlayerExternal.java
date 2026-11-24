@@ -1,13 +1,21 @@
 package mtgai.controller;
 
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.StringJoiner;
+import java.util.concurrent.ConcurrentHashMap;
 
+import forge.ai.AiProfileUtil;
+import forge.ai.AiProps;
 import forge.ai.LobbyPlayerAi;
 import forge.game.Game;
 import forge.game.player.Player;
 import forge.game.player.PlayerController;
 import forge.game.zone.ZoneType;
 import mtgai.decision.DecisionOracle;
+import mtgai.encode.ObservationProfile;
 import mtgai.match.GameRecord;
 import mtgai.match.Handicap;
 import mtgai.match.Watchdog;
@@ -25,7 +33,10 @@ public class LobbyPlayerExternal extends LobbyPlayerAi {
             "forge-default", "Default",
             "forge-cautious", "Cautious",
             "forge-reckless", "Reckless",
-            "forge-experimental", "Experimental");
+            "forge-experimental", "Experimental",
+            // Brawl stock opponents: Default plus big-board speed switches (2645); forge-default stays the anchor
+            "forge-brawl", "Brawl",
+            "forge-brawl-cache", "BrawlCache");
 
     /**
      * The Forge AI profile of agent {@code agent}: its {@link #FORGE_PROFILES} entry, else "Default". A stock-AI seat
@@ -33,6 +44,41 @@ public class LobbyPlayerExternal extends LobbyPlayerAi {
      */
     public static String profileFor(String agent) {
         return FORGE_PROFILES.getOrDefault(baseAgent(agent), "Default");
+    }
+
+    /** The big-board speed switches (2645), by name so this still builds against a Forge without them. */
+    private static final List<String> SPEED_SWITCHES =
+            List.of("CACHE_PREDICTED_COMBAT_ACROSS_PRIORITY", "MAX_BLOCKER_RELEASE_PREDICTIONS");
+    private static final Set<String> LOGGED_PROFILES = ConcurrentHashMap.newKeySet();
+
+    /**
+     * {@code profile} if Forge loaded it (res/ai/NAME.ai), else an IllegalStateException: Forge answers an unloaded
+     * profile with the AiProps enum defaults, so a missing file would silently play a different AI. The first use of
+     * each profile in a JVM logs its effective speed-switch values to stderr.
+     */
+    public static String requireLoadedProfile(String profile) {
+        final List<String> loaded = AiProfileUtil.getAvailableProfiles();
+        if (!loaded.contains(profile)) {
+            throw new IllegalStateException("Forge AI profile " + profile + " is not loaded (loaded: " + loaded
+                    + "); this Forge res/ai has no " + profile + ".ai");
+        }
+        if (LOGGED_PROFILES.add(profile)) {
+            System.err.println("mtgai: Forge AI profile " + profile + ": " + speedSwitches(profile));
+        }
+        return profile;
+    }
+
+    /** {@code NAME=value} for each speed switch under {@code profile} ({@code absent} = this Forge lacks the prop). */
+    public static String speedSwitches(String profile) {
+        final LobbyPlayerAi probe = new LobbyPlayerAi("profile-probe", null);
+        probe.setAiProfile(profile);
+        final StringJoiner out = new StringJoiner(" ");
+        for (String name : SPEED_SWITCHES) {
+            final AiProps prop = Arrays.stream(AiProps.values()).filter(v -> v.name().equals(name)).findFirst()
+                    .orElse(null);
+            out.add(name + "=" + (prop == null ? "absent" : AiProfileUtil.getAIProp(probe, prop)));
+        }
+        return out.toString();
     }
 
     /**
@@ -99,6 +145,7 @@ public class LobbyPlayerExternal extends LobbyPlayerAi {
     private final Watchdog watchdog;
     private final GameRecord record;
     private final SeatStats stats;
+    private final ObservationProfile observationProfile;
     private PlayerController lastController;
     /** Encoder 8 decision groups for an external seat (set by HeadlessMatch before the game starts). */
     private Control control = Control.NONE;
@@ -114,6 +161,12 @@ public class LobbyPlayerExternal extends LobbyPlayerAi {
 
     public LobbyPlayerExternal(String name, DecisionOracle oracle, int seat, PlayerControllerExternal.Exposure exposure,
                                Watchdog watchdog, GameRecord record, SeatStats stats, String aiProfile) {
+        this(name, oracle, seat, exposure, watchdog, record, stats, aiProfile, ObservationProfile.ENCODER10);
+    }
+
+    public LobbyPlayerExternal(String name, DecisionOracle oracle, int seat, PlayerControllerExternal.Exposure exposure,
+                               Watchdog watchdog, GameRecord record, SeatStats stats, String aiProfile,
+                               ObservationProfile observationProfile) {
         super(name, null);
         setAiProfile(aiProfile);
         this.oracle = oracle;
@@ -122,12 +175,14 @@ public class LobbyPlayerExternal extends LobbyPlayerAi {
         this.watchdog = watchdog;
         this.record = record;
         this.stats = stats;
+        this.observationProfile = java.util.Objects.requireNonNull(observationProfile);
     }
 
     private PlayerController create(Player p) {
         lastController = oracle == null
                 ? new WatchedAiController(p.getGame(), p, this, watchdog, stats)
-                : new PlayerControllerExternal(p.getGame(), p, this, oracle, seat, exposure, watchdog, record, stats, control);
+                : new PlayerControllerExternal(p.getGame(), p, this, oracle, seat, exposure, watchdog, record, stats, control,
+                        observationProfile);
         return lastController;
     }
 
@@ -167,5 +222,9 @@ public class LobbyPlayerExternal extends LobbyPlayerAi {
 
     public DecisionOracle oracle() {
         return oracle;
+    }
+
+    public ObservationProfile observationProfile() {
+        return observationProfile;
     }
 }

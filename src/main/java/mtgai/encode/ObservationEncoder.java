@@ -56,6 +56,8 @@ import mtgai.decision.DecisionKind;
  * the all-cards registry ({@link CardVocab}: every Forge card and token script, ids >= 1024 outside the v1 vocab; no new
  * byte, a model that knows only the v1 ids reads them as UNK); 10 =
  * 9 + combat history in object byte 35: attacked / dealt combat damage this turn, {@link #combatHistory}).
+ * An explicit {@link ObservationProfile#ENCODER11} opts into two commander summaries, larger library/seen caps,
+ * frozen seen-face snapshots and no Pauper classifier; existing constructors/default/model compatibility stay at 10.
  * Lists sorted "by card_id" (OWN_LIBRARY, OPP_SEEN, ORACLE) sort by min(id, UNK), then name, so they keep the v1
  * vocab's order under any id space.
  * One instance per seat per game: it remembers the opponent cards this seat has seen,
@@ -107,6 +109,7 @@ public final class ObservationEncoder {
     static final int Z_LIBRARY = 6;
     static final int Z_COMMAND = 7;
     static final int Z_SEEN = 8;
+    static final int Z_COMMANDER_INFO = 9;
 
     /** Object bytes 8-10, in bit order. */
     private static final Keyword[] KEYWORDS = {
@@ -118,7 +121,10 @@ public final class ObservationEncoder {
 
     private final CardVocab vocab;
     private final Player self;
-    /** Opponent cards seen this game: name -> (Forge ids seen, a representative card). */
+    private final ObservationProfile profile;
+    /** Public declarations, never live hidden card representatives. Captured at the first observation after setup. */
+    private List<Commander> commanders = List.of();
+    /** Opponent cards seen: name -> IDs plus a frozen face (11), or the original live representative (10). */
     private final Map<String, Seen> seen = new TreeMap<>();
     private int mulliganDecisions;
     /** HISTORY: the last MAX_HIST public actions as 12-byte tokens, most recent last; total count. */
@@ -142,7 +148,10 @@ public final class ObservationEncoder {
     private static final class Seen {
         final Set<Integer> ids = new LinkedHashSet<>();
         Card card;
+        byte[] face;
     }
+
+    private record Commander(int cardId, int identity, int side) { }
 
     public ObservationEncoder(CardVocab vocab, Player self) {
         this(vocab, self, HIST_RECORD);
@@ -150,9 +159,19 @@ public final class ObservationEncoder {
 
     /** {@code histRecord}: HISTORY tokens to record, clamped to [MAX_HIST, 255] (tests; production uses the property). */
     public ObservationEncoder(CardVocab vocab, Player self, int histRecord) {
+        this(vocab, self, ObservationProfile.ENCODER10, histRecord);
+    }
+
+    public ObservationEncoder(CardVocab vocab, Player self, ObservationProfile profile) {
+        this(vocab, self, profile, profile.history());
+    }
+
+    /** Encoder11 always records its wire cap of 32 HISTORY rows; only legacy10 supports a longer offline tail. */
+    public ObservationEncoder(CardVocab vocab, Player self, ObservationProfile profile, int histRecord) {
         this.vocab = vocab;
         this.self = self;
-        this.histRecord = Math.min(255, Math.max(MAX_HIST, histRecord));
+        this.profile = java.util.Objects.requireNonNull(profile);
+        this.histRecord = brawl() ? profile.history() : Math.min(255, Math.max(MAX_HIST, histRecord));
         self.getGame().subscribeToEvents(new Object() {
             @Subscribe
             public void on(GameEvent ev) {
@@ -168,9 +187,17 @@ public final class ObservationEncoder {
      * {@link #adoptState}.
      */
     public ObservationEncoder copyFor(Player copySeat) {
-        final ObservationEncoder e = new ObservationEncoder(vocab, copySeat, histRecord);
+        final ObservationEncoder e = new ObservationEncoder(vocab, copySeat, profile, histRecord);
         e.adoptState(this);
         return e;
+    }
+
+    public ObservationProfile profile() {
+        return profile;
+    }
+
+    private boolean brawl() {
+        return profile.version() == 11;
     }
 
     /** Sort key of a name in the lists sorted by card_id: min(id, UNK), the v1 vocab's order under any id space. */
@@ -191,11 +218,16 @@ public final class ObservationEncoder {
      * counted in {@link #unmappedSeen}); {@code pending} (SpellAbility id -> open history token) is re-keyed through the
      * stack instance ids, which the copy preserves while SpellAbility ids are fresh on every copy; the history tokens
      * are cloned, keeping the aliasing between {@code history} and {@code pending}. Mutable state is never shared with
-     * {@code from}: a rollout on the copy cannot change the live encoder. Call it after the copy is built (events fired
+     * {@code from}: a rollout on the copy cannot change the live encoder. Profile11 clones face snapshots directly,
+     * without searching the copy's private zones for representatives. Call it after the copy is built (events fired
      * while it was built are discarded) and before the first {@link #encode}.
      */
     public void adoptState(ObservationEncoder from) {
+        if (profile != from.profile) {
+            throw new IllegalArgumentException("cannot adopt a different observation profile");
+        }
         final Game dst = self.getGame();
+        commanders = List.copyOf(from.commanders);
         mulliganDecisions = from.mulliganDecisions;
         actions = from.actions;
         final Map<byte[], byte[]> tokens = new IdentityHashMap<>();
@@ -232,6 +264,11 @@ public final class ObservationEncoder {
         for (Map.Entry<String, Seen> e : from.seen.entrySet()) {
             final Seen s = new Seen();
             s.ids.addAll(e.getValue().ids);
+            if (brawl()) {
+                s.face = e.getValue().face.clone();
+                seen.put(e.getKey(), s);
+                continue;
+            }
             final Card old = e.getValue().card;
             Card c = old == null ? null : dst.findById(old.getId());
             if (old != null && (c == null || !cardName(c).equals(e.getKey()))) {
@@ -338,14 +375,23 @@ public final class ObservationEncoder {
     }
 
     public Observation encode(DecisionKind kind, List<Candidate> cands) {
+        if (brawl() && cands.size() > profile.candidates()) {
+            // Do not silently drop legal actions or change their indices.
+            throw new IllegalArgumentException("encoder11 candidates exceed " + profile.candidates());
+        }
         final Game game = self.getGame();
         final Player opp = self.getOpponents().getFirst();
         final byte[] glob = new byte[Observation.GLOBAL];
 
         // ---- OBJECTS: stack, battlefield self/opp, hand, graveyard self/opp, exile, command
         final List<Object> order = new ArrayList<>();   // Card or SpellAbilityStackInstance
+        final Map<SpellAbilityStackInstance, Integer> stackDepth = new IdentityHashMap<>();
+        int actualDepth = 0;
         for (SpellAbilityStackInstance si : game.getStack()) {
             order.add(si);
+            if (brawl()) {
+                stackDepth.put(si, actualDepth++);
+            }
         }
         addCards(order, self.getCardsIn(ZoneType.Battlefield));
         addCards(order, opp.getCardsIn(ZoneType.Battlefield));
@@ -358,17 +404,54 @@ public final class ObservationEncoder {
         final List<Card> command = new ArrayList<>(self.getCardsIn(ZoneType.Command));
         command.addAll(opp.getCardsIn(ZoneType.Command));
         addCards(order, command);
-        if (order.size() > MAX_OBJ) {
-            order.subList(MAX_OBJ, order.size()).clear();
+        if (brawl()) {
+            rememberVisible(order, opp); // BEFORE truncation; never seeded from a deck manifest/private zone
+            declareCommanders(opp);
+            final List<Object> promoted = new ArrayList<>(commanders);
+            for (Object o : order) {
+                if (publicCommander(o)) {
+                    promoted.add(o);
+                }
+            }
+            promoted.addAll(order);
+            final Set<Object> retained = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+            final Set<Integer> physical = new HashSet<>();
+            // A spell's source may also appear in a zone list; the stack instance is its physical row.
+            for (Object o : promoted) {
+                if (o instanceof SpellAbilityStackInstance si && si.getSpellAbility().isSpell()) {
+                    physical.add(si.getSourceCard().getId());
+                }
+            }
+            order.clear();
+            for (Object o : promoted) {
+                if (retained.add(o) && (!(o instanceof Card c) || physical.add(c.getId()))) {
+                    order.add(o);
+                }
+            }
+        }
+        // Zone knowledge is computed from this public prefix's *untruncated* physical objects only.
+        final Map<Integer, Integer> commanderZones = new HashMap<>();
+        if (brawl()) {
+            for (Object o : order) {
+                if (publicCommander(o)) {
+                    final Card c = objectCard(o);
+                    commanderZones.put(c.getId(), o instanceof SpellAbilityStackInstance si
+                            && si.getSpellAbility().isSpell() ? Z_STACK : zoneCode(c));
+                }
+            }
+        }
+        if (order.size() > profile.objects()) {
+            order.subList(profile.objects(), order.size()).clear();
             glob[29] |= 1;
         }
-        final Map<Object, Integer> index = new IdentityHashMap<>();
+        // Forge zone copies preserve card IDs/equality, but not Java identity. Legacy10 keeps its original map.
+        final Map<Object, Integer> index = brawl() ? new HashMap<>() : new IdentityHashMap<>();
         for (int i = 0; i < order.size(); i++) {
             final Object o = order.get(i);
             if (o instanceof SpellAbilityStackInstance si) {
                 index.put(si.getSpellAbility(), i);
                 index.putIfAbsent(si.getSourceCard(), i);
-            } else {
+            } else if (o instanceof Card) {
                 index.put(o, i);
             }
         }
@@ -389,10 +472,12 @@ public final class ObservationEncoder {
         int depth = 0;
         for (int i = 0; i < order.size(); i++) {
             final int off = i * Observation.OBJ;
-            if (order.get(i) instanceof SpellAbilityStackInstance si) {
+            if (order.get(i) instanceof Commander cm) {
+                writeCommander(obj, off, cm, commanderZones, opp);
+            } else if (order.get(i) instanceof SpellAbilityStackInstance si) {
                 final Card c = si.getSourceCard();
                 writeCard(obj, off, c, Z_STACK, si.getActivatingPlayer(), false);
-                obj[off + 22] = (byte) Math.min(depth++, 255);
+                obj[off + 22] = u8(brawl() ? stackDepth.get(si) : depth++);
             } else {
                 final Card c = (Card) order.get(i);
                 writeCard(obj, off, c, zoneCode(c), c.getController(), false);
@@ -429,24 +514,24 @@ public final class ObservationEncoder {
         }
 
         // ---- OPP_SEEN: update from what is visible now, then emit (by card_id, name)
-        for (Object o : order) {
-            final Card c = o instanceof SpellAbilityStackInstance si ? si.getSourceCard() : (Card) o;
-            if (c.getOwner() == opp && !c.isToken() && HiddenInfo.canSeeFace(c, self)) {
-                final Seen s = seen.computeIfAbsent(cardName(c), k -> new Seen());
-                s.ids.add(c.getId());
-                s.card = c;
-            }
+        if (!brawl()) {
+            rememberVisible(order, opp);
         }
         final List<Map.Entry<String, Seen>> seenList = new ArrayList<>(seen.entrySet());
         seenList.sort(Comparator.comparingInt((Map.Entry<String, Seen> e) -> sortId(e.getKey())).thenComparing(Map.Entry::getKey));
-        if (seenList.size() > MAX_OPP) {
-            seenList.subList(MAX_OPP, seenList.size()).clear();
+        if (seenList.size() > profile.opponent()) {
+            seenList.subList(profile.opponent(), seenList.size()).clear();
             glob[29] |= 4;
         }
         final byte[] oppSeen = new byte[seenList.size() * Observation.OBJ];
         for (int i = 0; i < seenList.size(); i++) {
             final Seen s = seenList.get(i).getValue();
-            writeStatic(oppSeen, i * Observation.OBJ, s.card, Z_SEEN, 1, 1, s.ids.size());
+            if (brawl()) {
+                System.arraycopy(s.face, 0, oppSeen, i * Observation.OBJ, Observation.OBJ);
+                oppSeen[i * Observation.OBJ + 21] = u8(s.ids.size());
+            } else {
+                writeStatic(oppSeen, i * Observation.OBJ, s.card, Z_SEEN, 1, 1, s.ids.size());
+            }
         }
 
         // ---- OWN_LIBRARY: position-tagged tokens for known top / bottom cards, then one token per distinct name
@@ -472,8 +557,8 @@ public final class ObservationEncoder {
         }
         final List<Map.Entry<String, List<Card>>> libList = new ArrayList<>(libGroups.entrySet());
         libList.sort(Comparator.comparingInt((Map.Entry<String, List<Card>> e) -> sortId(e.getKey())).thenComparing(Map.Entry::getKey));
-        final int nLib = Math.min(MAX_LIB, tagCards.size() + libList.size());
-        if (tagCards.size() + libList.size() > MAX_LIB) {
+        final int nLib = Math.min(profile.library(), tagCards.size() + libList.size());
+        if (tagCards.size() + libList.size() > profile.library()) {
             glob[29] |= 2;
         }
         final byte[] lib = new byte[nLib * Observation.OBJ];
@@ -530,7 +615,7 @@ public final class ObservationEncoder {
             glob[26] = u8(Math.max(0, mulliganDecisions - 1));
         }
         // opponent archetype id from the OPP_SEEN tokens as written (public information only), 0 = nothing seen
-        glob[27] = (byte) (vocab.archetypes() == null ? 0 : vocab.archetypes().predict(oppSeen));
+        glob[27] = (byte) (brawl() || vocab.archetypes() == null ? 0 : vocab.archetypes().predict(oppSeen));
         glob[28] = (byte) kind.ordinal();
         // encoder 5: untapped usable mana sources (one per permanent), and those that can make red
         glob[30] = u8(mana.count());
@@ -572,6 +657,78 @@ public final class ObservationEncoder {
     }
 
     // ------------------------------------------------------------------ helpers
+
+    private static Card objectCard(Object o) {
+        return o instanceof SpellAbilityStackInstance si ? si.getSourceCard() : o instanceof Card c ? c : null;
+    }
+
+    private void rememberVisible(List<Object> order, Player opp) {
+        for (Object o : order) {
+            final Card c = objectCard(o);
+            if (c != null && c.getOwner() == opp && !c.isToken() && HiddenInfo.canSeeFace(c, self)
+                    && (!brawl() || HiddenInfo.canSee(c, self))) {
+                final Seen s = seen.computeIfAbsent(cardName(c), k -> new Seen());
+                s.ids.add(c.getId());
+                if (brawl()) {
+                    s.face = new byte[Observation.OBJ];
+                    writeStatic(s.face, 0, c, Z_SEEN, 1, 1, 1);
+                } else {
+                    s.card = c; // encoder10 intentionally retains its original representative behavior
+                }
+            }
+        }
+    }
+
+    private void declareCommanders(Player opp) {
+        if (!commanders.isEmpty()) {
+            return;
+        }
+        final List<Commander> declarations = new ArrayList<>();
+        for (Player p : List.of(self, opp)) {
+            if (p.getCommanders().size() != 1) {
+                throw new IllegalStateException("encoder11 requires one declared commander per seat");
+            }
+            for (Card c : p.getCommanders()) {
+                // The declared printed identity is public even when the physical object is now hidden/transformed.
+                if (c.getPaperCard() == null) {
+                    throw new IllegalStateException("declared commander has no printed identity");
+                }
+                declarations.add(new Commander(c.getId(), vocab.id(c.getPaperCard().getName()), p == self ? 0 : 1));
+            }
+        }
+        commanders = List.copyOf(declarations);
+    }
+
+    private boolean publicCommander(Object o) {
+        final Card c = objectCard(o);
+        // Gate BEFORE comparing declared IDs: a hidden face-down commander cannot be discovered/promoted by ID.
+        if (c == null || !HiddenInfo.canSee(c, self) || !HiddenInfo.canSeeFace(c, self)) {
+            return false;
+        }
+        return commanders.stream().anyMatch(cm -> cm.cardId() == c.getId());
+    }
+
+    private void writeCommander(byte[] b, int off, Commander cm, Map<Integer, Integer> zones, Player opp) {
+        b[off] = (byte) cm.identity();
+        b[off + 1] = (byte) (cm.identity() >>> 8);
+        b[off + 2] = Z_COMMANDER_INFO;
+        b[off + 3] = (byte) cm.side();
+        b[off + 4] = (byte) cm.side();
+        b[off + 19] = (byte) NONE;
+        b[off + 20] = (byte) NONE;
+        b[off + 21] = 1;
+        b[off + 36] = 1;
+        // Conservative: either library, opponent hand, and unidentifiable face-down objects are unknown.
+        // Even a previously visible face-down commander is not tracked by its private ID. No hidden-zone lookup.
+        b[off + 37] = (byte) (int) zones.getOrDefault(cm.cardId(), 0);
+        final Player declaring = cm.side() == 0 ? self : opp;
+        for (Card declared : declaring.getCommanders()) {
+            if (declared.getId() == cm.cardId()) {
+                b[off + 38] = u8(declaring.getCommanderCast(declared)); // prior command casts, not payable cost
+                break;
+            }
+        }
+    }
 
     private void addCards(List<Object> order, Iterable<Card> cards) {
         for (Card c : sorted(cards)) {

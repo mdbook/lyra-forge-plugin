@@ -6,6 +6,7 @@ import forge.ai.AIOption;
 import forge.ai.LobbyPlayerAi;
 import forge.ai.PlayerControllerAi;
 import forge.game.Game;
+import forge.game.GameType;
 import forge.game.player.Player;
 import forge.game.player.PlayerController;
 
@@ -15,7 +16,8 @@ import forge.game.player.PlayerController;
  * (String, Set&lt;AIOption&gt;) constructor, so the desktop GUI seats it wherever it would seat a Forge AI.
  * The model loads in the constructor, so a missing model fails in the lobby (Forge falls back to the Default AI and
  * says why), not mid-game. Every decision the policy does not own goes to the inherited Forge AI with the Default
- * profile, as in self-play.
+ * profile, as in self-play. A Brawl game (hosted Constructed+{Brawl} or GameType.Brawl) plays the brawl11 model from
+ * {@code -Dmtgai.neural.brawl.dir}; without one (or if it fails to load) that seat is the Default Forge AI.
  */
 public class LobbyPlayerNeural extends LobbyPlayerAi {
     public LobbyPlayerNeural(String name, Set<AIOption> options) {
@@ -27,7 +29,17 @@ public class LobbyPlayerNeural extends LobbyPlayerAi {
     @Override
     public Player createIngamePlayer(Game game, int id) {
         final Player p = new Player(getName(), game, id);
-        p.setFirstController(NeuralSeat.get().controller(game, p, this, id == 0 ? 0 : 1));
+        final int seat = id == 0 ? 0 : 1;
+        if (!game.getRules().hasAppliedVariant(GameType.Brawl)) {
+            p.setFirstController(NeuralSeat.get().controller(game, p, this, seat));
+            return p;
+        }
+        try {
+            p.setFirstController(NeuralSeat.forBrawl().controller(game, p, this, seat));
+        } catch (RuntimeException e) {
+            System.err.println("[mtg-ai] Brawl game, no Brawl model (" + e.getMessage() + "): Neural seat = Default AI");
+            p.setFirstController(new PlayerControllerAi(game, p, this));
+        }
         return p;
     }
 

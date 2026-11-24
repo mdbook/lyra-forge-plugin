@@ -108,7 +108,7 @@ public final class HumanSeatCapture extends HumanDecisionObserver {
             return null;
         }
         final HumanGameLog log = HumanGameLog.existing(game); // only games with a Neural seat have one
-        if (log == null) {
+        if (log == null || log.seat().brawl()) {
             return null;
         }
         if (log.human == null) {
@@ -116,7 +116,7 @@ public final class HumanSeatCapture extends HumanDecisionObserver {
             if (index < 0 || index > 1) {
                 return null;
             }
-            log.human = new Seat(index, new ObservationEncoder(NeuralSeat.get().vocab(), p));
+            log.human = new Seat(index, new ObservationEncoder(log.seat().vocab(), p));
             log.addRecord(index, log.human.record);
         }
         return log.human.index == game.getRegisteredPlayers().indexOf(p) ? log.human : null;

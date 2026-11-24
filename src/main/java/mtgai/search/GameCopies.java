@@ -286,8 +286,9 @@ public final class GameCopies {
      * Per-turn player counters (cards drawn / discarded / ... this turn: Sneaky Snacker's third draw), the plotted
      * flag of exiled cards (Highway Robbery: cast free from exile), each card's turn-in-zone / turn-in-controller and
      * each battlefield card's attacks / damage dealt this turn (encoder 10's object byte 35, "attacked this turn"
-     * conditions), which GameCopier does not carry. The flag is set directly: {@code setPlotted} would fire a
-     * BecomesPlotted trigger on the copy.
+     * conditions), which GameCopier does not carry. Immutable rules effects also lose their replacement effects
+     * in GameCopier's non-paper-card path (including the commander return-to-Command rule). The flag is set
+     * directly: {@code setPlotted} would fire a BecomesPlotted trigger on the copy.
      */
     static void copyExtras(Game src, Game dst) {
         try {
@@ -310,6 +311,11 @@ public final class GameCopies {
             for (Card c : src.getCardsInGame()) {
                 final Card d = dst.findById(c.getId());
                 if (d != null) {
+                    if (c.isImmutable() && d.getReplacementEffects().isEmpty()) {
+                        for (forge.game.replacement.ReplacementEffect re : c.getReplacementEffects()) {
+                            d.addReplacementEffect(re.copy(d, true));
+                        }
+                    }
                     d.setTurnInZone(c.getTurnInZone());
                     d.setTurnInController(c.getTurnInController() == null ? null
                             : dst.getPlayer(c.getTurnInController().getId()));
