@@ -91,7 +91,7 @@ folder has the ones Lyra plays best) and start the game. The [build guide](docs/
 ## Configuration
 
 The seat reads its model from the folder named by `-Dmtgai.neural.dir` (default `neural`, relative to Forge's
-working directory). The model release ships that folder ready to use. The settings you are most likely to want:
+working directory). The model release ships that folder ready to use. The settings you're most likely to want:
 
 | property | what |
 |---|---|
@@ -121,7 +121,7 @@ folder layout are in the [configuration reference](docs/configuration.md).
 - [Build guide](docs/build.md): building against Forge Table, the jars, the overlay zip and the model release.
 - [Configuration](docs/configuration.md): the model folder and every system property the seat reads.
 - [CLI guide](docs/cli.md): the headless runner's commands, options and seat names.
-- [Architecture](docs/architecture.md): the package layout and exactly what the policy decides.
+- [Architecture](docs/architecture.md): the package layout and the full list of what the policy decides.
 
 ## Contributing
 

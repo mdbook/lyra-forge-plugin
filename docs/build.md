@@ -12,7 +12,7 @@
 The plugin depends on `forge-core`, `forge-game` and `forge-ai` from Forge Table (version `2.0.15-SNAPSHOT`, set by
 `forge.version` in `pom.xml`). They aren't on Maven Central, so install them into your local Maven repository first.
 
-Forge Table's own release tag doesn't exist yet, so this pins a known-good commit instead; once a tag is cut, swap it
+Forge Table has no release tag yet, so this pins a known-good commit instead; once a tag is cut, swap it
 in for `1a127f06d02f3e8085ee4100b0b81160c8250e2e` below.
 
 ```bash
